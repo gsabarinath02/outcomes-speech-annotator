@@ -1,8 +1,10 @@
+import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import TimeoutError as DatabasePoolTimeout
 
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -15,13 +17,39 @@ configure_logging()
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(application: FastAPI):
+    # Waiting here must be asynchronous: blocking sync dependency workers on
+    # pool checkout can prevent requests holding connections from finishing.
+    application.state.database_request_slots = asyncio.Semaphore(
+        min(32, settings.database_pool_size + settings.database_max_overflow)
+    )
     if settings.pii_model_preload_enabled:
         start_pii_model_preload()
     yield
 
 
-app = FastAPI(title=settings.app_name, debug=settings.debug, lifespan=lifespan)
+async def admit_database_request(request: Request):
+    path = request.url.path
+    if not path.startswith(settings.api_v1_prefix + "/") or path.startswith(settings.api_v1_prefix + "/media/"):
+        yield
+        return
+    slots = request.app.state.database_request_slots
+    try:
+        await asyncio.wait_for(slots.acquire(), timeout=settings.database_pool_timeout)
+    except TimeoutError:
+        raise HTTPException(
+            status_code=503, detail="The server is busy. Please retry shortly.", headers={"Retry-After": "1"}
+        ) from None
+    try:
+        yield
+    finally:
+        slots.release()
+
+
+app = FastAPI(
+    title=settings.app_name, debug=settings.debug, lifespan=lifespan,
+    dependencies=[Depends(admit_database_request)],
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -37,6 +65,15 @@ async def service_error_handler(_: Request, exc: ServiceError):
     body: dict = {"detail": exc.message}
     body.update(exc.extra)
     return JSONResponse(status_code=exc.status_code, content=body)
+
+
+@app.exception_handler(DatabasePoolTimeout)
+async def database_busy_handler(_: Request, exc: DatabasePoolTimeout):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The database is busy. Please retry shortly."},
+        headers={"Retry-After": "1"},
+    )
 
 
 app.include_router(health.router)

@@ -48,8 +48,11 @@ def stream_audio(
                 actor=actor,
                 organization_id=payload["organization_id"],
             )
+            # Authorization and audit are complete; file work must not hold a pool slot.
+            db.close()
             return service.build_combined_wav_response(file_locations, range_header)
         file_location = payload["file_location"]
+        db.close()
         return service.build_audio_response(file_location, range_header)
     except (ServiceError, KeyError, FileNotFoundError) as exc:
         if isinstance(exc, ServiceError):

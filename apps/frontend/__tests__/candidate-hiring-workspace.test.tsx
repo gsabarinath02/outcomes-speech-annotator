@@ -328,6 +328,8 @@ describe("CandidateHiringAssignmentPage", () => {
 
     render(<CandidateHiringAssignmentPage />);
 
+    const dialog = await screen.findByRole("dialog", { name: "Instructions" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start test" }));
     expect((await screen.findAllByText("sample.wav")).length).toBeGreaterThan(0);
     fireEvent.change(screen.getByLabelText("Final Transcript"), {
       target: { value: "first file transcript" },

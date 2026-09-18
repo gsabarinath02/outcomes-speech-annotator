@@ -5,7 +5,7 @@ from enum import Enum
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, load_only
 
 from app.models.enums import TaskStatusEnum, TaskWorkflowTypeEnum
 from app.models.task import (
@@ -30,6 +30,12 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, list):
         return [_json_safe(item) for item in value]
     return value
+
+
+ANNOTATION_PENDING_STATUSES = (
+    TaskStatusEnum.NOT_STARTED,
+    TaskStatusEnum.IN_PROGRESS,
+)
 
 
 SENSITIVE_AUDIT_FIELDS = {
@@ -296,8 +302,17 @@ class TaskRepository:
         page_size: int,
     ) -> tuple[list[AnnotationTask], int]:
         stmt = select(AnnotationTask).options(
-            joinedload(AnnotationTask.assignee),
-            joinedload(AnnotationTask.last_tagger),
+            # Queue rows never display transcripts, alignment JSON or source rows.
+            load_only(
+                AnnotationTask.id, AnnotationTask.organization_id, AnnotationTask.external_id,
+                AnnotationTask.workflow_type, AnnotationTask.file_location, AnnotationTask.comparison_audio_location,
+                AnnotationTask.status, AnnotationTask.assignee_id, AnnotationTask.last_tagger_id,
+                AnnotationTask.updated_at, AnnotationTask.last_saved_at, AnnotationTask.due_date,
+                AnnotationTask.language, AnnotationTask.speaker_role, AnnotationTask.duration_seconds,
+                AnnotationTask.version,
+            ),
+            joinedload(AnnotationTask.assignee).load_only(User.id, User.full_name, User.email),
+            joinedload(AnnotationTask.last_tagger).load_only(User.id, User.full_name, User.email),
         )
         count_stmt = select(func.count(AnnotationTask.id))
 
@@ -316,7 +331,7 @@ class TaskRepository:
             stmt = stmt.where(and_(*filters))
             count_stmt = count_stmt.where(and_(*filters))
 
-        stmt = stmt.order_by(AnnotationTask.updated_at.desc()).offset((page - 1) * page_size).limit(page_size)
+        stmt = stmt.order_by(AnnotationTask.updated_at.desc(), AnnotationTask.id.desc()).offset((page - 1) * page_size).limit(page_size)
 
         items = list(self.db.execute(stmt).scalars().all())
         total = self.db.execute(count_stmt).scalar_one()
@@ -458,38 +473,53 @@ class TaskRepository:
         *,
         assignee_id: str | None = None,
         organization_id: str | None = None,
+        unfinished_only: bool = False,
     ) -> tuple[str | None, str | None]:
-        prev_filters = [AnnotationTask.created_at < task.created_at]
-        next_filters = [AnnotationTask.created_at > task.created_at]
-        if organization_id:
-            prev_filters.append(AnnotationTask.organization_id == organization_id)
-            next_filters.append(AnnotationTask.organization_id == organization_id)
+        # A dataset is an upload job. Never navigate out of the opened dataset.
+        filters = [
+            AnnotationTask.organization_id == (organization_id or task.organization_id),
+            AnnotationTask.upload_job_id == task.upload_job_id,
+            AnnotationTask.id != task.id,
+        ]
         if assignee_id:
-            prev_filters.append(AnnotationTask.assignee_id == assignee_id)
-            next_filters.append(AnnotationTask.assignee_id == assignee_id)
+            filters.append(AnnotationTask.assignee_id == assignee_id)
+        before = or_(
+            AnnotationTask.created_at < task.created_at,
+            and_(AnnotationTask.created_at == task.created_at, AnnotationTask.id < task.id),
+        )
+        after = or_(
+            AnnotationTask.created_at > task.created_at,
+            and_(AnnotationTask.created_at == task.created_at, AnnotationTask.id > task.id),
+        )
         prev_stmt = (
             select(AnnotationTask.id)
-            .where(and_(*prev_filters))
-            .order_by(AnnotationTask.created_at.desc())
+            .where(*filters, before)
+            .order_by(AnnotationTask.created_at.desc(), AnnotationTask.id.desc())
             .limit(1)
         )
-        next_stmt = (
-            select(AnnotationTask.id)
-            .where(and_(*next_filters))
-            .order_by(AnnotationTask.created_at.asc())
-            .limit(1)
-        )
+        next_stmt = select(AnnotationTask.id).where(*filters)
+        if unfinished_only:
+            next_stmt = next_stmt.where(AnnotationTask.status.in_(ANNOTATION_PENDING_STATUSES))
+        next_stmt = next_stmt.order_by(AnnotationTask.created_at.asc(), AnnotationTask.id.asc()).limit(1)
         prev_id = self.db.execute(prev_stmt).scalar_one_or_none()
-        next_id = self.db.execute(next_stmt).scalar_one_or_none()
+        next_id = self.db.execute(next_stmt.where(after)).scalar_one_or_none()
+        if next_id is None and unfinished_only:
+            # Resuming from the middle must not strand earlier unfinished cases.
+            next_id = self.db.execute(next_stmt.where(before)).scalar_one_or_none()
         return prev_id, next_id
 
-    def get_next_unfinished_task(self, *, assignee_id: str | None = None, organization_id: str | None = None) -> str | None:
+    def get_next_unfinished_task(
+        self, *, assignee_id: str | None = None, organization_id: str | None = None,
+        unfinished_only: bool = False,
+    ) -> str | None:
         stmt = (
             select(AnnotationTask.id)
             .where(AnnotationTask.status != TaskStatusEnum.APPROVED)
-            .order_by(AnnotationTask.updated_at.asc())
+            .order_by(AnnotationTask.updated_at.asc(), AnnotationTask.id.asc())
             .limit(1)
         )
+        if unfinished_only:
+            stmt = stmt.where(AnnotationTask.status.in_(ANNOTATION_PENDING_STATUSES))
         if assignee_id:
             stmt = stmt.where(AnnotationTask.assignee_id == assignee_id)
         if organization_id:

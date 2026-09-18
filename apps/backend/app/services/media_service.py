@@ -5,7 +5,7 @@ import tempfile
 import wave
 from pathlib import Path
 
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 from app.core.config import get_settings
@@ -87,9 +87,17 @@ class MediaService:
 
         start, end = self._parse_range_header(range_header, file_size)
         content_length = end - start + 1
-        with path.open("rb") as audio_file:
-            audio_file.seek(start)
-            content = audio_file.read(content_length)
+
+        def chunks():
+            with path.open("rb") as audio_file:
+                audio_file.seek(start)
+                remaining = content_length
+                while remaining:
+                    chunk = audio_file.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
 
         headers.update(
             {
@@ -97,7 +105,7 @@ class MediaService:
                 "Content-Length": str(content_length),
             }
         )
-        return Response(content=content, status_code=206, media_type=media_type, headers=headers)
+        return StreamingResponse(chunks(), status_code=206, media_type=media_type, headers=headers)
 
     def _audio_media_type(self, filename: str) -> str:
         suffix = Path(filename).suffix.lower()

@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import TasksPage from "@/app/(dashboard)/tasks/page";
@@ -248,7 +248,37 @@ describe("TasksPage queue workflows", () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.clearAllMocks();
+  });
+
+  it("coalesces search typing into one request and cancels the old request", async () => {
+    render(<TasksPage />);
+    await screen.findByText("OUT-001");
+    const previousSignal = fetchTasks.mock.calls[0][1].signal as AbortSignal;
+    vi.useFakeTimers();
+    for (const value of ["1", "12", "12K", "12K batch"]) {
+      fireEvent.change(screen.getByLabelText("Search"), { target: { value } });
+    }
+    expect(fetchTasks).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(fetchTasks).toHaveBeenCalledTimes(2);
+    expect(fetchTasks).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ search: "12K batch", page: 1 }));
+    expect(previousSignal.aborted).toBe(true);
+  });
+
+  it("keeps filters when retrying a failed queue load", async () => {
+    render(<TasksPage />);
+    await screen.findByText("OUT-001");
+    fetchTasks.mockRejectedValueOnce(new Error("unavailable"));
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "Completed" } });
+    const retry = await screen.findByRole("button", { name: "Retry loading" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    fireEvent.click(retry);
+    await screen.findByText("OUT-001");
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(fetchTasks).toHaveBeenCalledTimes(3);
+    expect(fetchTasks).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ status: "Completed" }));
   });
 
   it("uses backend unassigned filtering instead of client-side page filtering", async () => {

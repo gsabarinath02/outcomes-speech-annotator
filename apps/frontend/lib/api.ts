@@ -90,7 +90,7 @@ async function request<T>(
   const { response, payload } = await performRequest(path, init, token, organizationScoped);
   if (!response.ok) {
     if (response.status === 401 && token && allowRefresh && path !== "/auth/refresh") {
-      const refreshed = await refreshStoredSession();
+      const refreshed = await refreshStoredSession(token);
       if (refreshed) {
         return request<T>(path, init, refreshed.access_token, false, organizationScoped);
       }
@@ -148,7 +148,7 @@ async function requestBlob(
   const response = await fetch(apiUrl(path), { headers });
   if (!response.ok) {
     if (response.status === 401 && allowRefresh) {
-      const refreshed = await refreshStoredSession();
+      const refreshed = await refreshStoredSession(token);
       if (refreshed) {
         return requestBlob(path, refreshed.access_token, false, organizationScoped);
       }
@@ -191,28 +191,73 @@ function activeOrganizationHeaderValue(): string | null {
   return activeOrganizations[0]?.id ?? null;
 }
 
-async function refreshStoredSession(): Promise<TokenResponse | null> {
-  const session = readSession();
-  if (!session.refreshToken) {
-    clearSession();
-    return null;
-  }
+// Retain the last successful attempt so a late 401 can reuse its result.
+// The result is usable only while its tokens still match the stored session.
+let sessionRefresh: { accessToken: string; refreshToken: string; promise: Promise<TokenResponse | null> } | null = null;
 
+async function refreshStoredSession(failedAccessToken: string): Promise<TokenResponse | null> {
+  const session = readSession();
+  let attempt = sessionRefresh;
+  if (!attempt || attempt.accessToken !== failedAccessToken ||
+      (session.accessToken === failedAccessToken && session.refreshToken !== attempt.refreshToken)) {
+    if (session.accessToken !== failedAccessToken || !session.refreshToken) return null;
+    attempt = {
+      accessToken: failedAccessToken,
+      refreshToken: session.refreshToken,
+      promise: performSessionRefresh(failedAccessToken, session.refreshToken),
+    };
+    sessionRefresh = attempt;
+  }
   try {
-    const data = await request<TokenResponse>(
+    const refreshed = await attempt.promise;
+    const current = readSession();
+    if (!refreshed && sessionRefresh === attempt) sessionRefresh = null;
+    return refreshed && current.accessToken === refreshed.access_token && current.refreshToken === refreshed.refresh_token
+      ? refreshed
+      : null;
+  } catch (error) {
+    if (sessionRefresh === attempt) sessionRefresh = null;
+    throw error;
+  }
+}
+
+async function performSessionRefresh(accessToken: string, refreshToken: string): Promise<TokenResponse | null> {
+  const controller = new AbortController();
+  let timeout: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timeout = setTimeout(() => {
+      const error = new APIError("Session refresh timed out. Please retry.", 504, null);
+      reject(error);
+      controller.abort(error);
+    }, 10_000);
+  });
+  const sessionUnchanged = () => {
+    const current = readSession();
+    return current.accessToken === accessToken && current.refreshToken === refreshToken;
+  };
+  try {
+    const data = await Promise.race([deadline, request<TokenResponse>(
       "/auth/refresh",
       {
         method: "POST",
-        body: JSON.stringify({ refresh_token: session.refreshToken }),
+        body: JSON.stringify({ refresh_token: refreshToken }),
+        signal: controller.signal,
       },
       undefined,
       false
-    );
+    )]);
+    if (!sessionUnchanged()) return null;
     writeSession(data.access_token, data.refresh_token, data.user);
     return data;
-  } catch {
-    clearSession();
-    return null;
+  } catch (error) {
+    if (error instanceof APIError && (error.status === 401 || error.status === 403)) {
+      if (sessionUnchanged()) clearSession();
+      return null;
+    }
+    // A busy server or network failure is not an invalid login.
+    throw error;
+  } finally {
+    clearTimeout(timeout!);
   }
 }
 
@@ -308,6 +353,7 @@ export async function fetchTasks(
     dateTo?: string;
     page?: number;
     pageSize?: number;
+    signal?: AbortSignal;
   }
 ): Promise<TaskListResponse> {
   const query = new URLSearchParams();
@@ -320,7 +366,34 @@ export async function fetchTasks(
   if (params.dateTo) query.set("date_to", params.dateTo);
   if (params.page) query.set("page", String(params.page));
   if (params.pageSize) query.set("page_size", String(params.pageSize));
-  return request<TaskListResponse>(`/tasks?${query.toString()}`, { method: "GET" }, token);
+  const controller = new AbortController();
+  const cancel = () => controller.abort(params.signal?.reason);
+  if (params.signal?.aborted) cancel();
+  else params.signal?.addEventListener("abort", cancel, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 30_000);
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(controller.signal.reason);
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return await Promise.race([
+      request<TaskListResponse>(`/tasks?${query.toString()}`, { method: "GET", signal: controller.signal }, token),
+      aborted,
+    ]);
+  } catch (error) {
+    if (timedOut) throw new APIError("Loading tasks timed out. Please retry or narrow your filters.", 504, null);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener("abort", onAbort);
+    params.signal?.removeEventListener("abort", cancel);
+  }
 }
 
 export async function fetchTask(token: string, taskId: string): Promise<TaskDetail> {

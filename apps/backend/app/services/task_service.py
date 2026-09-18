@@ -138,7 +138,11 @@ class TaskService:
             assignee_id = "unassigned"
         else:
             assignee_id = actor.id
-        return self.task_repo.get_next_unfinished_task(assignee_id=assignee_id, organization_id=organization.id)
+        return self.task_repo.get_next_unfinished_task(
+            assignee_id=assignee_id,
+            organization_id=organization.id,
+            unfinished_only=actor.role == RoleEnum.ANNOTATOR,
+        )
 
     def save_combined_task(
         self,
@@ -1773,6 +1777,7 @@ class TaskService:
             task,
             assignee_id=assignee_scope,
             organization_id=task.organization_id,
+            unfinished_only=bool(viewer and viewer.role == RoleEnum.ANNOTATOR),
         )
         return TaskDetailResponse(
             id=task.id,

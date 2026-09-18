@@ -101,9 +101,11 @@ function workflowTypeClass(task: TaskListItem): string {
 export default function TasksPage() {
   const { accessToken, user, activeOrganizationId } = useAuth();
   const [search, setSearch] = useState("");
+  const [searchInput, setSearchInput] = useState("");
   const [statusFilter, setStatusFilter] = useState<TaskStatus | "All">("All");
   const [assigneeFilter, setAssigneeFilter] = useState<string>("all");
   const [page, setPage] = useState(1);
+  const [pageInput, setPageInput] = useState("1");
   const [data, setData] = useState<Awaited<ReturnType<typeof fetchTasks>> | null>(null);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [assigneeDraftByTask, setAssigneeDraftByTask] = useState<Record<string, string>>({});
@@ -124,6 +126,7 @@ export default function TasksPage() {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkResult, setBulkResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [loading, startTransition] = useTransition();
   const router = useRouter();
@@ -131,6 +134,15 @@ export default function TasksPage() {
   const isAnnotator = user?.role === "ANNOTATOR";
   const isReviewer = user?.role === "REVIEWER";
   const assignedQueueLabel = isAdmin ? "Open Next Unfinished" : "Open Next Assigned";
+
+  useEffect(() => {
+    if (searchInput === search) return;
+    const timer = window.setTimeout(() => {
+      setPage(1);
+      setSearch(searchInput);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput, search]);
 
   useEffect(() => {
     if (!accessToken || !isAdmin) {
@@ -160,12 +172,14 @@ export default function TasksPage() {
     setSelectedTaskIds([]);
     setBulkResult(null);
     setError(null);
+    setLoadError(null);
     setPage(1);
   }, [activeOrganizationId]);
 
   useEffect(() => {
     if (!accessToken || (!isAdmin && !user?.id)) return;
     let cancelled = false;
+    const controller = new AbortController();
     startTransition(async () => {
       try {
         const effectiveAssigneeId = isAdmin
@@ -178,7 +192,8 @@ export default function TasksPage() {
           status: statusFilter === "All" ? undefined : statusFilter,
           assigneeId: effectiveAssigneeId,
           page,
-          pageSize: 25
+          pageSize: 25,
+          signal: controller.signal,
         });
         if (cancelled) return;
         setData(response);
@@ -201,18 +216,19 @@ export default function TasksPage() {
           return next;
         });
         setSelectedTaskIds((prev) => prev.filter((taskId) => response.items.some((task) => task.id === taskId)));
-        setError(null);
+        setLoadError(null);
       } catch (err) {
         if (cancelled) return;
         if (err instanceof APIError) {
-          setError(err.message);
+          setLoadError(err.message);
           return;
         }
-        setError("Failed to load tasks");
+        setLoadError("Failed to load tasks");
       }
     });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [accessToken, statusFilter, assigneeFilter, search, page, isAdmin, user?.id, reloadKey, activeOrganizationId]);
 
@@ -266,6 +282,10 @@ export default function TasksPage() {
     if (!data) return 1;
     return Math.max(1, Math.ceil(data.total / data.page_size));
   }, [data]);
+
+  useEffect(() => {
+    setPageInput(String(page));
+  }, [page, search, statusFilter, assigneeFilter, activeOrganizationId]);
 
   async function openNextTask() {
     if (!accessToken) return;
@@ -956,11 +976,8 @@ export default function TasksPage() {
           <label className="flex flex-col gap-1.5">
             <span className="text-xs font-medium text-[#676280]">Search</span>
             <input
-              value={search}
-              onChange={(event) => {
-                setPage(1);
-                setSearch(event.target.value);
-              }}
+              value={searchInput}
+              onChange={(event) => setSearchInput(event.target.value)}
               placeholder="Search by task ID or file location"
               className="oa-input"
             />
@@ -1356,6 +1373,14 @@ export default function TasksPage() {
           </div>
         ) : null}
 
+        {loadError ? (
+          <div role="alert" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#f0c8c8] bg-[#fff3f3] px-3 py-2 text-sm text-[#a13a3a]">
+            <span>{loadError}</span>
+            <button type="button" onClick={() => setReloadKey((value) => value + 1)} disabled={loading} className="oa-btn-secondary px-3 py-1.5 text-sm disabled:opacity-50">
+              Retry loading
+            </button>
+          </div>
+        ) : null}
         {error ? (
           <p className="mt-4 rounded-lg border border-[#f0c8c8] bg-[#fff3f3] px-3 py-2 text-sm text-[#a13a3a]">
             {error}
@@ -1541,14 +1566,45 @@ export default function TasksPage() {
         </div>
       </div>
 
-      <div className="flex items-center justify-between">
-        <span className="text-sm text-[#6f6a89]">
+      <nav aria-label="Task pages" className="flex flex-wrap items-center justify-between gap-3">
+        <span aria-live="polite" className="text-sm text-[#6f6a89]">
           Page {page} of {totalPages}
         </span>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const requestedPage = Number(pageInput);
+              if (!data || loading || !Number.isInteger(requestedPage) || requestedPage < 1 || requestedPage > totalPages) return;
+              setPage(requestedPage);
+              setPageInput(String(requestedPage));
+            }}
+          >
+            <label htmlFor="task-page-number" className="text-sm text-[#6f6a89]">Go to page</label>
+            <input
+              id="task-page-number"
+              type="number"
+              min={1}
+              max={totalPages}
+              step={1}
+              required
+              value={pageInput}
+              onChange={(event) => setPageInput(event.target.value)}
+              disabled={!data || loading || totalPages <= 1}
+              className="oa-input w-24 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-50"
+            />
+            <button
+              type="submit"
+              disabled={!data || loading || totalPages <= 1}
+              className="oa-btn-secondary px-3 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Go
+            </button>
+          </form>
           <button
             type="button"
-            disabled={page <= 1}
+            disabled={loading || page <= 1}
             onClick={() => setPage((prev) => Math.max(1, prev - 1))}
             className="oa-btn-secondary px-3 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -1556,14 +1612,14 @@ export default function TasksPage() {
           </button>
           <button
             type="button"
-            disabled={!data || page >= totalPages}
+            disabled={!data || loading || page >= totalPages}
             onClick={() => setPage((prev) => prev + 1)}
             className="oa-btn-secondary px-3 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-50"
           >
             Next
           </button>
         </div>
-      </div>
+      </nav>
 
       {loading ? (
         <p className="rounded-lg border border-[#e6dcf2] bg-[#f8f4ff] px-3 py-2 text-sm text-[#6e6987]">Loading tasks...</p>

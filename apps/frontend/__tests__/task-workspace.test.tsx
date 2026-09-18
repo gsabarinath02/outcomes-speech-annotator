@@ -22,6 +22,7 @@ const {
   authState,
   searchParamsState,
   fetchTask,
+  patchQuestionnaireAnswers,
 	  fetchAudioURL,
 	  fetchTaskAudioGroup,
 	  fetchPIILabels,
@@ -34,6 +35,7 @@ const {
 	  startTask,
 	} = vi.hoisted(
   () => ({
+    patchQuestionnaireAnswers: vi.fn(),
     push: vi.fn(),
     authState: {
       user: {
@@ -174,6 +176,8 @@ vi.mock("@/components/auth-provider", () => ({
 }));
 
 vi.mock("@/lib/api", () => ({
+  fetchComparisonAudioURL: vi.fn().mockResolvedValue({ url: "/api/v1/media/audio/comparison-token", expires_in_seconds: 300 }),
+  patchQuestionnaireAnswers: (...args: unknown[]) => patchQuestionnaireAnswers(...args),
   APIError: class APIError extends Error {
     status: number;
     payload: unknown;
@@ -208,7 +212,7 @@ describe("TaskWorkspacePage", () => {
     localStorage.removeItem(draftKey);
     localStorage.setItem(ANNOTATOR_GUIDED_TOUR_STORAGE_KEY, "complete");
     vi.useRealTimers();
-	    fetchTask.mockResolvedValue(mockTask);
+	    fetchTask.mockReset().mockResolvedValue(mockTask);
 	    fetchAudioURL.mockResolvedValue({ url: "/api/v1/media/audio/token", expires_in_seconds: 300 });
 	    fetchTaskAudioGroup.mockResolvedValue(mockAudioGroup);
 	    fetchPIILabels.mockResolvedValue({ items: [] });
@@ -243,7 +247,7 @@ describe("TaskWorkspacePage", () => {
       alignment_intervals: [{ start_seconds: 0, end_seconds: 0.4, labels: ["PHONE"], text: "1234567890" }],
       words: [],
     });
-	    patchTaskCombined.mockResolvedValue({ task: { ...mockTask, version: 2 } });
+	    patchTaskCombined.mockReset().mockResolvedValue({ task: { ...mockTask, version: 2 } });
 	    saveTaskAudioGroupFullTranscript.mockResolvedValue({
 	      ...mockAudioGroup,
 	      full_transcript_text: "edited full call",
@@ -251,7 +255,7 @@ describe("TaskWorkspacePage", () => {
 	      full_transcript_review_version: 1,
 	      full_transcript_review_updated_at: new Date().toISOString(),
 	    });
-    startTask.mockResolvedValue({
+    startTask.mockReset().mockResolvedValue({
       task: {
         ...mockTask,
         status: "In Progress",
@@ -840,7 +844,11 @@ describe("TaskWorkspacePage", () => {
     );
   });
 
-  it("opens the next task from the keyboard only after required sections are verified", async () => {
+  it.each([
+    ["task-2", "/tasks/task-2"],
+    ["task-3", "/tasks/task-3"],
+    [null, "/tasks"],
+  ])("uses the saved next task %s after required sections are verified", async (nextTaskId, destination) => {
     fetchTask.mockResolvedValueOnce({ ...mockTask, next_task_id: "task-2" });
     startTask.mockResolvedValueOnce({
       task: {
@@ -860,7 +868,7 @@ describe("TaskWorkspacePage", () => {
         assignee_id: "annotator-1",
         assignee_name: "Annotator",
         assignee_email: "annotator@test.com",
-        next_task_id: "task-2",
+        next_task_id: nextTaskId,
         version: 3,
       },
     });
@@ -878,12 +886,38 @@ describe("TaskWorkspacePage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save Audio Masking" }));
     fireEvent.click(screen.getByRole("button", { name: "Save Metadata" }));
 
-    await screen.findByRole("button", { name: "Save and Next" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save and Next" })).toBeEnabled());
     act(() => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "n" }));
     });
 
-    await waitFor(() => expect(push).toHaveBeenCalledWith("/tasks/task-2"));
+    await waitFor(() => expect(push).toHaveBeenCalledWith(destination));
+  });
+
+  it.each([
+    ["task-3", "/tasks/task-3"],
+    [null, "/tasks"],
+  ])("uses the saved next task %s when completing audio comparisons", async (nextTaskId, destination) => {
+    const comparisonTask = {
+      ...mockTask,
+      status: "In Progress",
+      workflow_type: "AUDIO_COMPARISON",
+      next_task_id: "stale-task",
+      questionnaire_snapshot: {
+        title: "Audio review",
+        questions: [{ id: "quality", label: "Quality", type: "text", required: true, sort_order: 1 }],
+      },
+      questionnaire_answers: { quality: "Checked" },
+    };
+    fetchTask.mockResolvedValueOnce(comparisonTask);
+    patchQuestionnaireAnswers.mockResolvedValueOnce({
+      task: { ...comparisonTask, status: "Completed", version: 2, next_task_id: nextTaskId },
+    });
+
+    render(<TaskWorkspacePage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Complete and Next" }));
+    await waitFor(() => expect(push).toHaveBeenCalledWith(destination));
+    expect(push).not.toHaveBeenCalledWith("/tasks/stale-task");
   });
 
   it("shows keyboard shortcuts and saves the next task with Ctrl Enter", async () => {
@@ -924,7 +958,7 @@ describe("TaskWorkspacePage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save Audio Masking" }));
     fireEvent.click(screen.getByRole("button", { name: "Save Metadata" }));
 
-    await screen.findByRole("button", { name: "Save and Next" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save and Next" })).toBeEnabled());
     act(() => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true }));
     });

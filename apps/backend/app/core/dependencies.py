@@ -1,8 +1,9 @@
 from collections.abc import Generator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -55,9 +56,27 @@ def get_current_user(
     session_id = payload.get("sid")
     if not session_id or not user.active_session_id or session_id != user.active_session_id:
         raise replaced_session_exception
-    user.last_activity_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(user)
+    # Authenticate every request, but record presence at most once per minute.
+    # The conditional UPDATE also coalesces requests from other processes.
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=60)
+    last_activity = user.last_activity_at
+    if last_activity is not None and last_activity.tzinfo is None:
+        last_activity = last_activity.replace(tzinfo=timezone.utc)
+    if last_activity is None or last_activity < cutoff:
+        db.execute(
+            update(User)
+            .where(User.id == user.id, User.active_session_id == session_id)
+            .where(or_(User.last_activity_at.is_(None), User.last_activity_at < cutoff))
+            .values(last_activity_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        db.refresh(user)
+        if not user.is_active:
+            raise credentials_exception
+        if user.active_session_id != session_id:
+            raise replaced_session_exception
     return user
 
 

@@ -36,6 +36,11 @@ class AnnotationTask(Base, TimestampMixin):
         Index("ix_annotation_tasks_assignee_id", "assignee_id"),
         Index("ix_annotation_tasks_last_tagger_id", "last_tagger_id"),
         Index("ix_annotation_tasks_updated_at", "updated_at"),
+        Index("ix_tasks_queue_assignee", "organization_id", "assignee_id", "updated_at", "id"),
+        Index("ix_tasks_queue_assignee_status", "organization_id", "assignee_id", "status", "updated_at", "id"),
+        Index("ix_tasks_queue_org", "organization_id", "updated_at", "id"),
+        Index("ix_tasks_queue_org_status", "organization_id", "status", "updated_at", "id"),
+        Index("ix_tasks_navigation", "organization_id", "upload_job_id", "assignee_id", "created_at", "id"),
         Index("ix_annotation_tasks_custom_metadata_gin", "custom_metadata", postgresql_using="gin"),
     )
 

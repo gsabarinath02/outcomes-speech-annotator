@@ -64,6 +64,22 @@ def _word_tokens(text: str) -> list[str]:
 
 
 def _edit_distance(reference: list[Any] | str, hypothesis: list[Any] | str) -> int:
+    # Shared context contributes no edits. Compare only the changed middle so
+    # long, mostly-correct transcripts do not need a full quadratic comparison.
+    start = 0
+    common_length = min(len(reference), len(hypothesis))
+    while start < common_length and reference[start] == hypothesis[start]:
+        start += 1
+    reference_end, hypothesis_end = len(reference), len(hypothesis)
+    while reference_end > start and hypothesis_end > start and reference[reference_end - 1] == hypothesis[hypothesis_end - 1]:
+        reference_end -= 1
+        hypothesis_end -= 1
+    reference = reference[start:reference_end]
+    hypothesis = hypothesis[start:hypothesis_end]
+    if len(reference) < len(hypothesis):
+        reference, hypothesis = hypothesis, reference
+    if not hypothesis:
+        return len(reference)
     previous = list(range(len(hypothesis) + 1))
     for row_index, reference_item in enumerate(reference, start=1):
         current = [row_index] + [0] * len(hypothesis)

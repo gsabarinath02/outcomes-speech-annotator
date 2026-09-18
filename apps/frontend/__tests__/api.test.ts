@@ -24,13 +24,150 @@ import {
   startTask,
   updateUser,
 } from "@/lib/api";
-import { readSession, writeSession } from "@/lib/session";
+import { clearSession, readSession, writeSession } from "@/lib/session";
+
+const refreshUser = { id: "refresh-user", email: "refresh@test.com", full_name: "Annotator", role: "ANNOTATOR" as const };
+const refreshedSession = { access_token: "renewed-access", refresh_token: "renewed-refresh", token_type: "bearer", user: refreshUser };
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe("shared session refresh", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  it("shares refresh across JSON and download requests, including a late 401", async () => {
+    writeSession("expired-access", "refresh-secret", refreshUser);
+    const refresh = deferredResponse();
+    const late = deferredResponse();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/auth/refresh")) return refresh.promise;
+      if (new Headers(init?.headers).get("Authorization") === "Bearer expired-access") {
+        if (path.endsWith("/auth/me")) return late.promise;
+        return new Response("expired", { status: 401 });
+      }
+      return new Response(JSON.stringify({ total: 0 }));
+    });
+    const queue = fetchTasks("expired-access", { page: 1 });
+    const download = downloadTaskExport("expired-access", { format: "csv" });
+    const user = fetchCurrentUser("expired-access");
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/auth/refresh"))).toBe(true));
+    refresh.resolve(new Response(JSON.stringify(refreshedSession)));
+    await Promise.all([queue, download]);
+    late.resolve(new Response("expired", { status: 401 }));
+    await user;
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/auth/refresh"))).toHaveLength(1);
+    expect(readSession().accessToken).toBe("renewed-access");
+  });
+
+  it.each(["logout", "new login", "failed old refresh"])("does not revive or overwrite a session after %s", async (action) => {
+    writeSession(`expired-${action}`, "refresh-secret", refreshUser);
+    const refresh = deferredResponse();
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockImplementationOnce(() => refresh.promise);
+    const request = fetchCurrentUser(`expired-${action}`);
+    const rejected = expect(request).rejects.toMatchObject({ status: 401 });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    if (action === "logout") clearSession();
+    else writeSession("other-access", "other-refresh", { ...refreshUser, id: "other-user" });
+    refresh.resolve(action === "failed old refresh"
+      ? new Response("invalid refresh", { status: 401 })
+      : new Response(JSON.stringify(refreshedSession)));
+    await rejected;
+    expect(readSession().accessToken).toBe(action === "logout" ? null : "other-access");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves login on a temporary refresh failure and allows another attempt", async () => {
+    writeSession("busy-access", "refresh-secret", refreshUser);
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockResolvedValueOnce(new Response("busy", { status: 503 }))
+      .mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(refreshedSession)))
+      .mockResolvedValueOnce(new Response(JSON.stringify(refreshUser)));
+    await expect(fetchCurrentUser("busy-access")).rejects.toMatchObject({ status: 503 });
+    expect(readSession().accessToken).toBe("busy-access");
+    await expect(fetchCurrentUser("busy-access")).resolves.toMatchObject({ id: refreshUser.id });
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("bounds a stalled refresh and releases it for a later retry", async () => {
+    vi.useFakeTimers();
+    writeSession("stalled-access", "refresh-secret", refreshUser);
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const request = fetchCurrentUser("stalled-access");
+    const rejected = expect(request).rejects.toMatchObject({ status: 504 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await rejected;
+    expect(readSession().accessToken).toBe("stalled-access");
+    expect(vi.getTimerCount()).toBe(0);
+    fetchMock.mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(refreshedSession)))
+      .mockResolvedValueOnce(new Response(JSON.stringify(refreshUser)));
+    await expect(fetchCurrentUser("stalled-access")).resolves.toMatchObject({ id: refreshUser.id });
+  });
+});
 
 describe("API client error handling", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     localStorage.clear();
+  });
+
+  it("times out a stalled queue request without retrying it", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      })
+    );
+    const result = fetchTasks("test-token", { page: 1 });
+    const rejected = expect(result).rejects.toMatchObject({ status: 504, message: expect.stringContaining("timed out") });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await rejected;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels an obsolete queue request and clears its timeout", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      })
+    );
+    const controller = new AbortController();
+    const result = fetchTasks("test-token", { page: 1, signal: controller.signal });
+    const rejected = expect(result).rejects.toMatchObject({ name: "AbortError" });
+    controller.abort();
+    await rejected;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces the queue deadline even if session refresh stalls", async () => {
+    vi.useFakeTimers();
+    writeSession("old-access", "old-refresh", {
+      id: "user-1", email: "annotator@test.com", full_name: "Annotator", role: "ANNOTATOR",
+    });
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: "expired" }), { status: 401 }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const result = fetchTasks("old-access", { page: 1 });
+    const rejected = expect(result).rejects.toMatchObject({ status: 504 });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await rejected;
   });
 
   it("wraps non-JSON error responses in APIError", async () => {

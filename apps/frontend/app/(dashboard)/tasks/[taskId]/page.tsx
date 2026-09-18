@@ -2160,7 +2160,7 @@ export default function TaskWorkspacePage() {
       }
     }
 
-    const nextTaskId = nextTask?.next_task_id ?? task?.next_task_id;
+    const nextTaskId = nextTask?.next_task_id;
     router.push(nextTaskId ? `/tasks/${nextTaskId}` : "/tasks");
     return true;
   }
@@ -3205,7 +3205,7 @@ function AudioComparisonWorkspace({
     setError(null);
   }
 
-  async function saveAnswers(targetStatus?: TaskStatus, comment?: string | null): Promise<boolean> {
+  async function saveAnswers(targetStatus?: TaskStatus, comment?: string | null): Promise<TaskDetail | false> {
     if (!accessToken || savingRef.current) return false;
     const token = accessToken;
     const currentTaskId = currentTask.id;
@@ -3233,7 +3233,7 @@ function AudioComparisonWorkspace({
       setAnswers(changedWhileSaving ? answersRef.current : returnedAnswers);
       setDirty(changedWhileSaving);
       setSaveState(changedWhileSaving ? "unsaved" : "saved");
-      return true;
+      return response.task;
     } catch (err) {
       setSaveState("error");
       setError(err instanceof APIError ? err.message : "Failed to save questionnaire answers");
@@ -3248,7 +3248,7 @@ function AudioComparisonWorkspace({
     try {
       const saved = await saveAnswers("Completed", "Audio comparison questionnaire completed");
       if (!saved) return;
-      const nextTaskId = currentTask.next_task_id;
+      const nextTaskId = saved.next_task_id;
       router.push(nextTaskId ? `/tasks/${nextTaskId}` : "/tasks");
     } finally {
       setBusyAction(null);
