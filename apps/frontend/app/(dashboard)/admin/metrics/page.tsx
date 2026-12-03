@@ -125,6 +125,8 @@ export default function AdminMetricsPage() {
   const [newLabelColor, setNewLabelColor] = useState("#0f766e");
   const [newLabelDescription, setNewLabelDescription] = useState("");
   const [loadingMetrics, setLoadingMetrics] = useState(true);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
+  const [metricsAttempt, setMetricsAttempt] = useState(0);
   const [labelBusy, setLabelBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -317,7 +319,8 @@ export default function AdminMetricsPage() {
 
     async function loadMetrics() {
       setLoadingMetrics(true);
-      setError(null);
+      setMetricsError(null);
+      setMetrics(null);
       try {
         const data = await fetchAdminMetrics(accessToken as string, {
           status: appliedFilters.status,
@@ -327,20 +330,23 @@ export default function AdminMetricsPage() {
           dateFrom: appliedFilters.dateFrom || null,
           dateTo: appliedFilters.dateTo || null,
           organizationId: activeOrganizationId,
+          signal: controller.signal,
         });
         if (!cancelled) setMetrics(data);
       } catch (err) {
-        if (!cancelled) setError(err instanceof APIError ? err.message : "Failed to load metrics");
+        if (!cancelled) setMetricsError(err instanceof APIError ? err.message : "Failed to load metrics");
       } finally {
         if (!cancelled) setLoadingMetrics(false);
       }
     }
 
+    const controller = new AbortController();
     void loadMetrics();
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [accessToken, appliedFilters, canAdmin, activeOrganizationId]);
+  }, [accessToken, appliedFilters, canAdmin, activeOrganizationId, metricsAttempt]);
 
   async function reloadLabels() {
     if (!accessToken) return;
@@ -425,13 +431,21 @@ export default function AdminMetricsPage() {
             </p>
           </div>
           <div className="rounded-lg border border-[#e5e7eb] bg-white px-3 py-2 text-xs text-[#6b7280]">
-            {metrics ? `Updated ${new Date(metrics.generated_at).toLocaleString()}` : "Loading metrics..."}
+            {loadingMetrics ? "Loading metrics..." : metrics ? `Updated ${new Date(metrics.generated_at).toLocaleString()}` : "Metrics unavailable"}
           </div>
         </div>
       </section>
 
       {error ? (
         <div className="rounded-xl border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-sm text-[#991b1b]">{error}</div>
+      ) : null}
+      {metricsError ? (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-sm text-[#991b1b]">
+          <span>{metricsError}</span>
+          <button type="button" className="oa-btn-secondary px-3 py-1.5" onClick={() => setMetricsAttempt((attempt) => attempt + 1)}>
+            Retry metrics
+          </button>
+        </div>
       ) : null}
       {message ? (
         <div className="rounded-xl border border-[#bbf7d0] bg-[#f0fdf4] px-4 py-3 text-sm text-[#166534]">{message}</div>
@@ -458,7 +472,7 @@ export default function AdminMetricsPage() {
         <BreakdownCard
           title="Task Status Breakdown"
           items={statusBreakdown}
-          emptyMessage="No tasks match these filters."
+          emptyMessage={loadingMetrics ? "Loading task counts..." : metricsError ? "Task counts are unavailable." : "No tasks match these filters."}
           formatValue={formatInteger}
         />
       </section>

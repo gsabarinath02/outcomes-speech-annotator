@@ -156,6 +156,29 @@ describe("API client error handling", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("times out a stalled metrics request even when fetch ignores cancellation", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+    const result = fetchAdminMetrics("test-token", { organizationId: "org-1" });
+    const rejected = expect(result).rejects.toMatchObject({ status: 504, message: expect.stringContaining("metrics timed out") });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await rejected;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cancels obsolete metrics requests without retrying or leaving timers", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+    const controller = new AbortController();
+    const result = fetchAdminMetrics("test-token", { signal: controller.signal });
+    const rejected = expect(result).rejects.toMatchObject({ name: "AbortError" });
+    controller.abort();
+    await rejected;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("enforces the queue deadline even if session refresh stalls", async () => {
     vi.useFakeTimers();
     writeSession("old-access", "old-refresh", {

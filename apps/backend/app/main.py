@@ -11,6 +11,7 @@ from app.core.logging import configure_logging
 from app.routers import auth, exports, health, hiring, jobs, media, metrics, organizations, pii_labels, security, tasks, uploads, users
 from app.services.errors import ServiceError
 from app.services.pii_detection_service import start_pii_model_preload
+from app.services.metrics_cache import MetricsSnapshotCache
 
 settings = get_settings()
 configure_logging()
@@ -23,6 +24,8 @@ async def lifespan(application: FastAPI):
     application.state.database_request_slots = asyncio.Semaphore(
         min(32, settings.database_pool_size + settings.database_max_overflow)
     )
+    application.state.metrics_request_slots = asyncio.Semaphore(2)
+    application.state.metrics_cache = MetricsSnapshotCache(settings.metrics_snapshot_ttl_seconds)
     if settings.pii_model_preload_enabled:
         start_pii_model_preload()
     yield
@@ -34,16 +37,28 @@ async def admit_database_request(request: Request):
         yield
         return
     slots = request.app.state.database_request_slots
+    metrics_slots = request.app.state.metrics_request_slots if path == settings.api_v1_prefix + "/metrics/admin" else None
+    metrics_acquired = False
+    database_acquired = False
     try:
-        await asyncio.wait_for(slots.acquire(), timeout=settings.database_pool_timeout)
-    except TimeoutError:
-        raise HTTPException(
-            status_code=503, detail="The server is busy. Please retry shortly.", headers={"Retry-After": "1"}
-        ) from None
-    try:
+        try:
+            # Heavy reports cannot occupy every worker/connection needed for saves.
+            if metrics_slots is not None:
+                await asyncio.wait_for(metrics_slots.acquire(), timeout=settings.database_pool_timeout)
+                metrics_acquired = True
+            await asyncio.wait_for(slots.acquire(), timeout=settings.database_pool_timeout)
+            database_acquired = True
+        except TimeoutError:
+            raise HTTPException(
+                status_code=503, detail="The server is busy. Please retry shortly.", headers={"Retry-After": "1"}
+            ) from None
         yield
     finally:
-        slots.release()
+        if database_acquired:
+            slots.release()
+        if metrics_acquired:
+            metrics_slots.release()
+
 
 
 app = FastAPI(

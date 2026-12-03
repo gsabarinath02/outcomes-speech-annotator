@@ -39,3 +39,21 @@ def test_distance_matches_full_matrix_for_all_short_sequences():
 def test_distance_preserves_word_and_character_error_counts(left, right, expected):
     assert _edit_distance(left, right) == expected
     assert _edit_distance(right, left) == expected
+
+
+def test_normalization_preserves_unicode_and_punctuation_semantics():
+    import random
+    import re
+    import unicodedata
+    from app.services.metrics_service import _normalize_transcript
+
+    def original(text):
+        text = unicodedata.normalize('NFKC', text).casefold()
+        return re.sub(r'\s+', ' ', ''.join(c if c.isalnum() else ' ' for c in text)).strip()
+
+    samples = ['José—12_mg', 'İ ½ ² Ⅳ', '中文 हिन्दी العربية', 'a\u200db\u0301\x1cc', 'ＡＢＣ\t\n\r']
+    rng = random.Random(20261203)
+    for _ in range(1000):
+        samples.append(''.join(chr(rng.randrange(0x110000)) for _ in range(40)))
+    for sample in samples:
+        assert _normalize_transcript(sample) == original(sample)

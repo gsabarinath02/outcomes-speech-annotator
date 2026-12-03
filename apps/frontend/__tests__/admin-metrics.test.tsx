@@ -359,4 +359,30 @@ describe("AdminMetricsPage", () => {
       })
     );
   });
+  it("offers a retry after failure and does not show an empty data result while loading", async () => {
+    fetchAdminMetrics.mockRejectedValueOnce(new Error("server unavailable"));
+    render(<AdminMetricsPage />);
+    expect(screen.getByText("Loading task counts...")).toBeInTheDocument();
+    expect(screen.queryByText("No tasks match these filters.")).not.toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Failed to load metrics");
+    expect(screen.getByText("Metrics unavailable")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry metrics" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/^Updated /)).toBeInTheDocument());
+    expect(fetchAdminMetrics).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts the old metrics request when filters change and on unmount", async () => {
+    render(<AdminMetricsPage />);
+    await waitFor(() => expect(fetchAdminMetrics).toHaveBeenCalledTimes(1));
+    const oldSignal = fetchAdminMetrics.mock.calls[0][1].signal;
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "Completed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Filters" }));
+    await waitFor(() => expect(fetchAdminMetrics).toHaveBeenCalledTimes(2));
+    expect(oldSignal.aborted).toBe(true);
+    const newSignal = fetchAdminMetrics.mock.calls[1][1].signal;
+    cleanup();
+    expect(newSignal.aborted).toBe(true);
+  });
+
 });

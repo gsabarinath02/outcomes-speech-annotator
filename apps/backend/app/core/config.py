@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     database_pool_size: int = Field(default=5, ge=1, le=100, alias="DATABASE_POOL_SIZE")
     database_max_overflow: int = Field(default=10, ge=0, le=100, alias="DATABASE_MAX_OVERFLOW")
     database_pool_timeout: float = Field(default=10, gt=0, le=120, alias="DATABASE_POOL_TIMEOUT")
+    metrics_snapshot_ttl_seconds: float = Field(default=15, ge=0, le=60, alias="METRICS_SNAPSHOT_TTL_SECONDS")
     jwt_secret_key: str = Field(default="dev-secret", alias="JWT_SECRET_KEY")
     jwt_refresh_secret_key: str = Field(default="dev-refresh-secret", alias="JWT_REFRESH_SECRET_KEY")
     token_expire_minutes: int = Field(default=30, alias="TOKEN_EXPIRE_MINUTES")

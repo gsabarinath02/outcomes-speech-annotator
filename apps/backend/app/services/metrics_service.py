@@ -1,12 +1,14 @@
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from rapidfuzz.distance import Levenshtein
 from sqlalchemy import and_, case, func, or_, select
-from sqlalchemy.orm import Session, joinedload, load_only, selectinload
+from sqlalchemy.orm import Session, aliased, load_only
 
 from app.core.config import get_settings
 from app.models.activity import UserActivityEntry
@@ -45,17 +47,40 @@ LOW_CONFIDENCE_THRESHOLD = 0.8
 MAX_HEARTBEAT_SECONDS = 300
 
 
+@dataclass(frozen=True, slots=True)
+class _MetricsPerson:
+    id: str
+    full_name: str
+    email: str
+
+
+@dataclass(frozen=True, slots=True)
+class _MetricsTask:
+    """Read-only projection; reports never need mutable ORM task instances."""
+    id: str
+    external_id: str
+    upload_job_id: str
+    final_transcript: str | None
+    status: TaskStatusEnum
+    language: str | None
+    duration_seconds: Any
+    pii_annotations: Any
+    masked_audio_location: str | None
+    masked_audio_intervals: Any
+    masked_audio_reference_intervals: Any
+    masked_audio_alignment_intervals: Any
+    assignee_id: str | None
+    last_tagger_id: str | None
+    updated_at: datetime
+    assignee: _MetricsPerson | None
+    last_tagger: _MetricsPerson | None
+
+
 def _normalize_transcript(text: str) -> str:
     normalized = unicodedata.normalize("NFKC", text).casefold()
-    metric_chars = []
-    for char in normalized:
-        if char.isalnum():
-            metric_chars.append(char)
-        elif char.isspace():
-            metric_chars.append(" ")
-        else:
-            metric_chars.append(" ")
-    return re.sub(r"\s+", " ", "".join(metric_chars)).strip()
+    # Unicode \w is isalnum plus underscore. Replace underscore too, retaining
+    # exactly the original normalization while scanning in the regex engine.
+    return re.sub(r"[\W_]+", " ", normalized).strip()
 
 
 def _word_tokens(text: str) -> list[str]:
@@ -64,34 +89,9 @@ def _word_tokens(text: str) -> list[str]:
 
 
 def _edit_distance(reference: list[Any] | str, hypothesis: list[Any] | str) -> int:
-    # Shared context contributes no edits. Compare only the changed middle so
-    # long, mostly-correct transcripts do not need a full quadratic comparison.
-    start = 0
-    common_length = min(len(reference), len(hypothesis))
-    while start < common_length and reference[start] == hypothesis[start]:
-        start += 1
-    reference_end, hypothesis_end = len(reference), len(hypothesis)
-    while reference_end > start and hypothesis_end > start and reference[reference_end - 1] == hypothesis[hypothesis_end - 1]:
-        reference_end -= 1
-        hypothesis_end -= 1
-    reference = reference[start:reference_end]
-    hypothesis = hypothesis[start:hypothesis_end]
-    if len(reference) < len(hypothesis):
-        reference, hypothesis = hypothesis, reference
-    if not hypothesis:
-        return len(reference)
-    previous = list(range(len(hypothesis) + 1))
-    for row_index, reference_item in enumerate(reference, start=1):
-        current = [row_index] + [0] * len(hypothesis)
-        for column_index, hypothesis_item in enumerate(hypothesis, start=1):
-            substitution_cost = 0 if reference_item == hypothesis_item else 1
-            current[column_index] = min(
-                previous[column_index] + 1,
-                current[column_index - 1] + 1,
-                previous[column_index - 1] + substitution_cost,
-            )
-        previous = current
-    return previous[-1]
+    # Exact unit-cost distance for both word sequences and Unicode characters.
+    # No cutoff/approximation: the existing WER/CER definitions stay unchanged.
+    return Levenshtein.distance(reference, hypothesis)
 
 
 def _rounded_rate(errors: int, total: int) -> float | None:
@@ -729,15 +729,25 @@ class MetricsService:
             date_to=date_to,
             organization_id=organization_id,
         )
-        tasks = self._load_tasks(filters, include_variants=False)
-        comparison_tasks = self._load_tasks(
-            [
+        tasks = self._load_tasks(filters)
+        variants_by_task: dict[str, list[Any]] = defaultdict(list)
+        variant_rows = self.db.execute(
+            select(
+                TaskTranscriptVariant.task_id,
+                TaskTranscriptVariant.source_key,
+                TaskTranscriptVariant.source_label,
+                TaskTranscriptVariant.transcript_text,
+            )
+            .join(AnnotationTask, AnnotationTask.id == TaskTranscriptVariant.task_id)
+            .where(and_(
                 *filters,
                 AnnotationTask.final_transcript.is_not(None),
                 func.length(func.trim(AnnotationTask.final_transcript)) > 0,
-            ],
-            include_variants=True,
+            ))
         )
+        for variant in variant_rows:
+            variants_by_task[variant.task_id].append(variant)
+        comparison_tasks = [task for task in tasks if task.id in variants_by_task]
         status_counts = Counter(task.status.value for task in tasks)
 
         model_accumulators: dict[str, dict[str, Any]] = {}
@@ -755,16 +765,16 @@ class MetricsService:
 
         for task in comparison_tasks:
             reference = task.final_transcript or ""
-            reference_words = _word_tokens(reference)
             normalized_reference = _normalize_transcript(reference)
+            reference_words = normalized_reference.split()
             if not reference_words and not normalized_reference:
                 continue
 
             source_metrics: list[TaskSourceErrorMetric] = []
-            for variant in task.transcript_variants:
+            for variant in variants_by_task[task.id]:
                 hypothesis = variant.transcript_text or ""
-                hypothesis_words = _word_tokens(hypothesis)
                 normalized_hypothesis = _normalize_transcript(hypothesis)
+                hypothesis_words = normalized_hypothesis.split()
                 word_errors = _edit_distance(reference_words, hypothesis_words)
                 character_errors = _edit_distance(normalized_reference, normalized_hypothesis)
                 reference_word_count = len(reference_words)
@@ -772,15 +782,14 @@ class MetricsService:
                 wer = _rounded_rate(word_errors, reference_word_count)
                 cer = _rounded_rate(character_errors, reference_character_count)
 
-                accumulator = model_accumulators.setdefault(
-                    variant.source_key,
-                    _new_model_accumulator(
+                accumulator = model_accumulators.get(variant.source_key)
+                if accumulator is None:
+                    accumulator = model_accumulators[variant.source_key] = _new_model_accumulator(
                         source_key=variant.source_key,
                         source_label=variant.source_label,
                         group_key="all",
                         group_label="All tasks",
-                    ),
-                )
+                    )
                 _add_model_error(
                     accumulator,
                     task_id=task.id,
@@ -793,15 +802,14 @@ class MetricsService:
                 )
 
                 language_key = task.language or "unknown"
-                language_accumulator = language_model_accumulators.setdefault(
-                    (language_key, variant.source_key),
-                    _new_model_accumulator(
+                language_accumulator = language_model_accumulators.get((language_key, variant.source_key))
+                if language_accumulator is None:
+                    language_accumulator = language_model_accumulators[(language_key, variant.source_key)] = _new_model_accumulator(
                         source_key=variant.source_key,
                         source_label=variant.source_label,
                         group_key=language_key,
                         group_label=language_key,
-                    ),
-                )
+                    )
                 _add_model_error(
                     language_accumulator,
                     task_id=task.id,
@@ -814,15 +822,14 @@ class MetricsService:
                 )
 
                 bucket_key, bucket_label = _duration_bucket(task.duration_seconds)
-                duration_accumulator = duration_model_accumulators.setdefault(
-                    (bucket_key, variant.source_key),
-                    _new_model_accumulator(
+                duration_accumulator = duration_model_accumulators.get((bucket_key, variant.source_key))
+                if duration_accumulator is None:
+                    duration_accumulator = duration_model_accumulators[(bucket_key, variant.source_key)] = _new_model_accumulator(
                         source_key=variant.source_key,
                         source_label=variant.source_label,
                         group_key=bucket_key,
                         group_label=bucket_label,
-                    ),
-                )
+                    )
                 _add_model_error(
                     duration_accumulator,
                     task_id=task.id,
@@ -879,6 +886,7 @@ class MetricsService:
         tagger_metrics = self._build_tagger_metrics(tasks)
         user_metrics = self._build_user_metrics(
             tasks,
+            task_filters=filters,
             organization_id=organization_id,
             date_from=date_from,
             date_to=date_to,
@@ -942,44 +950,51 @@ class MetricsService:
             masking_interval_drilldowns=masking_interval_drilldowns[:50],
         )
 
-    def _load_tasks(self, filters: list[Any], *, include_variants: bool) -> list[AnnotationTask]:
-        options = [
-            load_only(
-                AnnotationTask.id,
-                AnnotationTask.external_id,
-                AnnotationTask.upload_job_id,
-                AnnotationTask.final_transcript,
-                AnnotationTask.status,
-                AnnotationTask.language,
-                AnnotationTask.duration_seconds,
-                AnnotationTask.pii_annotations,
-                AnnotationTask.masked_audio_location,
-                AnnotationTask.masked_audio_intervals,
-                AnnotationTask.masked_audio_reference_intervals,
-                AnnotationTask.masked_audio_alignment_intervals,
-                AnnotationTask.assignee_id,
-                AnnotationTask.last_tagger_id,
-                AnnotationTask.updated_at,
-            ),
-            joinedload(AnnotationTask.assignee).load_only(User.id, User.full_name, User.email),
-            joinedload(AnnotationTask.last_tagger).load_only(User.id, User.full_name, User.email),
+    def _load_tasks(self, filters: list[Any]) -> list[_MetricsTask]:
+        assignee = aliased(User)
+        tagger = aliased(User)
+        array_columns = [
+            AnnotationTask.pii_annotations,
+            AnnotationTask.masked_audio_intervals,
+            AnnotationTask.masked_audio_reference_intervals,
+            AnnotationTask.masked_audio_alignment_intervals,
         ]
-        if include_variants:
-            options.append(
-                selectinload(AnnotationTask.transcript_variants).load_only(
-                    TaskTranscriptVariant.source_key,
-                    TaskTranscriptVariant.source_label,
-                    TaskTranscriptVariant.transcript_text,
-                )
-            )
+        # Empty arrays need no JSON decoding. All consumers already treat NULL
+        # and [] alike; populated historical data is always retained.
+        arrays = [case((func.json_array_length(column) > 0, column), else_=None).label(column.key)
+                  for column in array_columns]
         stmt = (
-            select(AnnotationTask)
-            .options(*options)
+            select(
+                AnnotationTask.id, AnnotationTask.external_id, AnnotationTask.upload_job_id,
+                AnnotationTask.final_transcript, AnnotationTask.status, AnnotationTask.language,
+                AnnotationTask.duration_seconds, AnnotationTask.masked_audio_location,
+                AnnotationTask.assignee_id, AnnotationTask.last_tagger_id, AnnotationTask.updated_at,
+                *arrays,
+                assignee.full_name.label("assignee_name"), assignee.email.label("assignee_email"),
+                tagger.full_name.label("tagger_name"), tagger.email.label("tagger_email"),
+            )
+            .outerjoin(assignee, assignee.id == AnnotationTask.assignee_id)
+            .outerjoin(tagger, tagger.id == AnnotationTask.last_tagger_id)
+            .where(and_(*filters))
             .order_by(AnnotationTask.updated_at.desc())
         )
-        if filters:
-            stmt = stmt.where(and_(*filters))
-        return list(self.db.execute(stmt).unique().scalars().all())
+        people: dict[str, _MetricsPerson] = {}
+        tasks = []
+        for row in self.db.execute(stmt):
+            values = dict(row._mapping)
+            for prefix, id_field, result_field in [
+                ("assignee", "assignee_id", "assignee"), ("tagger", "last_tagger_id", "last_tagger"),
+            ]:
+                name, email = values.pop(prefix + "_name"), values.pop(prefix + "_email")
+                user_id = values[id_field]
+                if user_id and name is not None:
+                    if user_id not in people:
+                        people[user_id] = _MetricsPerson(user_id, name, email)
+                    values[result_field] = people[user_id]
+                else:
+                    values[result_field] = None
+            tasks.append(_MetricsTask(**values))
+        return tasks
 
     def _build_filters(
         self,
@@ -1012,7 +1027,7 @@ class MetricsService:
             filters.append(AnnotationTask.updated_at <= datetime.combine(date_to, datetime.max.time(), tzinfo=timezone.utc))
         return filters
 
-    def _build_pii_metrics(self, tasks: list[AnnotationTask]) -> PIIMetrics:
+    def _build_pii_metrics(self, tasks: list[_MetricsTask]) -> PIIMetrics:
         by_label: Counter[str] = Counter()
         by_source: Counter[str] = Counter()
         total = 0
@@ -1041,7 +1056,7 @@ class MetricsService:
 
     def _build_masking_metrics(
         self,
-        tasks: list[AnnotationTask],
+        tasks: list[_MetricsTask],
     ) -> tuple[MaskingMetrics, list[MaskingTaskMetric], list[MaskingIntervalMetric]]:
         masked_tasks = 0
         scored_masked_tasks = 0
@@ -1223,7 +1238,7 @@ class MetricsService:
             interval_metrics,
         )
 
-    def _build_tagger_metrics(self, tasks: list[AnnotationTask]) -> list[TaggerMetric]:
+    def _build_tagger_metrics(self, tasks: list[_MetricsTask]) -> list[TaggerMetric]:
         grouped: dict[str | None, dict[str, Any]] = defaultdict(
             lambda: {
                 "user_id": None,
@@ -1260,8 +1275,9 @@ class MetricsService:
 
     def _build_user_metrics(
         self,
-        tasks: list[AnnotationTask],
+        tasks: list[_MetricsTask],
         *,
+        task_filters: list[Any],
         organization_id: str,
         date_from: date | None,
         date_to: date | None,
@@ -1269,6 +1285,10 @@ class MetricsService:
         users = list(
             self.db.execute(
                 select(User)
+                .options(load_only(
+                    User.id, User.full_name, User.email, User.role, User.is_active,
+                    User.last_login_at, User.last_activity_at, User.active_session_started_at,
+                ))
                 .join(OrganizationMembership, OrganizationMembership.user_id == User.id)
                 .where(OrganizationMembership.organization_id == organization_id)
                 .where(OrganizationMembership.is_active.is_(True))
@@ -1277,7 +1297,9 @@ class MetricsService:
             .scalars()
             .all()
         )
-        task_ids = [task.id for task in tasks]
+        # Join the indexed task scope instead of generating tens of thousands
+        # of bind parameters and loading historical annotation JSON payloads.
+        task_scope = select(AnnotationTask.id).where(and_(*task_filters))
         user_ids = [user.id for user in users]
         now = datetime.now(timezone.utc)
 
@@ -1312,22 +1334,25 @@ class MetricsService:
                 if task.status == TaskStatusEnum.APPROVED:
                     approved_task_ids[task.last_tagger_id].add(task.id)
 
-        audit_logs: list[TaskAuditLog] = []
-        status_history: list[TaskStatusHistory] = []
-        if task_ids:
+        audit_logs = []
+        status_history = []
+        if tasks:
             audit_logs = list(
                 self.db.execute(
-                    select(TaskAuditLog)
-                    .where(TaskAuditLog.task_id.in_(task_ids))
+                    select(TaskAuditLog.actor_user_id, TaskAuditLog.task_id, TaskAuditLog.created_at)
+                    .where(TaskAuditLog.task_id.in_(task_scope))
                     .order_by(TaskAuditLog.created_at.asc())
-                ).scalars().all()
+                ).all()
             )
             status_history = list(
                 self.db.execute(
-                    select(TaskStatusHistory)
-                    .where(TaskStatusHistory.task_id.in_(task_ids))
+                    select(
+                        TaskStatusHistory.changed_by_id, TaskStatusHistory.task_id,
+                        TaskStatusHistory.new_status, TaskStatusHistory.changed_at,
+                    )
+                    .where(TaskStatusHistory.task_id.in_(task_scope))
                     .order_by(TaskStatusHistory.changed_at.asc())
-                ).scalars().all()
+                ).all()
             )
 
         task_audit_counts: Counter[str] = Counter()
@@ -1381,26 +1406,30 @@ class MetricsService:
             if minutes is not None:
                 turnaround_minutes[history.changed_by_id].append(minutes)
 
-        security_events: list[SecurityAuditEvent] = []
+        security_events = []
         if user_ids:
             organization_filter = SecurityAuditEvent.organization_id == organization_id
             if organization_id == DEFAULT_ORGANIZATION_ID:
                 organization_filter = or_(organization_filter, SecurityAuditEvent.organization_id.is_(None))
             security_events = list(
                 self.db.execute(
-                    select(SecurityAuditEvent)
+                    select(
+                        SecurityAuditEvent.actor_user_id,
+                        func.count().label("event_count"),
+                        func.sum(case((SecurityAuditEvent.risk_level == "high", 1), else_=0)).label("high_count"),
+                    )
                     .where(SecurityAuditEvent.actor_user_id.in_(user_ids))
                     .where(organization_filter)
-                ).scalars().all()
+                    .group_by(SecurityAuditEvent.actor_user_id)
+                ).all()
             )
         security_event_counts: Counter[str] = Counter()
         high_risk_security_event_counts: Counter[str] = Counter()
         for event in security_events:
             if not event.actor_user_id:
                 continue
-            security_event_counts[event.actor_user_id] += 1
-            if event.risk_level == "high":
-                high_risk_security_event_counts[event.actor_user_id] += 1
+            security_event_counts[event.actor_user_id] = event.event_count
+            high_risk_security_event_counts[event.actor_user_id] = event.high_count
 
         activity_stats: dict[str, dict[str, int]] = defaultdict(
             lambda: {"active_seconds": 0, "task_active_seconds": 0, "idle_seconds": 0}

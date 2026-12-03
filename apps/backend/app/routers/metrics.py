@@ -2,7 +2,7 @@ import csv
 import io
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -46,6 +46,7 @@ def record_activity_heartbeat(
 
 @router.get("/admin", response_model=AdminMetricsResponse)
 def get_admin_metrics(
+    request: Request,
     status: TaskStatusEnum | None = Query(default=None),
     assignee_id: str | None = Query(default=None),
     job_id: str | None = Query(default=None),
@@ -57,14 +58,16 @@ def get_admin_metrics(
     organization: Organization = Depends(get_current_organization),
 ):
     service = MetricsService(db)
-    return service.get_admin_metrics(
-        status=status,
-        assignee_id=assignee_id,
-        upload_job_id=job_id,
-        language=language,
-        date_from=date_from,
-        date_to=date_to,
-        organization_id=organization.id,
+    # Role, active session and organization access dependencies have already
+    # succeeded. Never cache authorization or mix organizations/filter scopes.
+    key = (organization.id, status, assignee_id, job_id, language, date_from, date_to)
+    return request.app.state.metrics_cache.get(
+        key,
+        lambda: service.get_admin_metrics(
+            status=status, assignee_id=assignee_id, upload_job_id=job_id,
+            language=language, date_from=date_from, date_to=date_to,
+            organization_id=organization.id,
+        ),
     )
 
 

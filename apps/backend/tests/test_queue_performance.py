@@ -101,3 +101,29 @@ def test_admission_waits_asynchronously_and_releases_capacity(monkeypatch):
         await anext(next_request)
         await next_request.aclose()
     asyncio.run(scenario())
+
+
+def test_metrics_admission_reserves_capacity_for_annotation_and_releases_on_cancel(monkeypatch):
+    monkeypatch.setattr(settings, 'database_pool_timeout', 1)
+    async def scenario():
+        state = SimpleNamespace(database_request_slots=asyncio.Semaphore(2), metrics_request_slots=asyncio.Semaphore(1))
+        def request(path):
+            return Request({'type': 'http', 'path': path, 'headers': [], 'app': SimpleNamespace(state=state)})
+        first = admit_database_request(request('/api/v1/metrics/admin'))
+        await anext(first)
+        waiting = admit_database_request(request('/api/v1/metrics/admin'))
+        pending = asyncio.create_task(anext(waiting))
+        await asyncio.sleep(0)
+        annotation = admit_database_request(request('/api/v1/tasks'))
+        await anext(annotation)
+        await annotation.aclose()
+        pending.cancel()
+        try:
+            await pending
+        except asyncio.CancelledError:
+            pass
+        await first.aclose()
+        # Both slots survive cancelled requests and can be acquired again.
+        assert state.database_request_slots._value == 2
+        assert state.metrics_request_slots._value == 1
+    asyncio.run(scenario())

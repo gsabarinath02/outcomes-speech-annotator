@@ -1428,3 +1428,66 @@ def test_admin_metrics_scores_alignment_adjustments_without_interval_ids(
     assert payload["masking_metrics"]["alignment_adjusted_intervals"] == 2
     assert payload["masking_metrics"]["alignment_trimmed_duration_ms"] == 400
     assert {item["text"] for item in payload["masking_interval_drilldowns"][:2]} == {"john", "smith"}
+
+
+def test_admin_metrics_reads_tasks_once_and_omits_audit_payloads(db_session, seed_users):
+    """A large scope must not duplicate task loads or build an IN list per task."""
+    from sqlalchemy import event
+
+    job = _create_metrics_upload_job(db_session, seed_users['admin'])
+    actor_id = seed_users['annotator'].id
+    now = datetime.now(timezone.utc)
+    for index in range(40):
+        task = _create_metrics_task(
+            db_session, upload_job=job, external_id=f'PERF-{index}',
+            final_transcript='the patient is well',
+            variants=[('model_a', 'Model A', 'the patient was well')],
+            last_tagger_id=actor_id,
+        )
+        db_session.add(TaskAuditLog(
+            task_id=task.id, actor_user_id=actor_id, action='SAVE',
+            previous_values={'final_transcript': 'large historical text ' * 200},
+            new_values={'final_transcript': 'large historical text ' * 200},
+            changed_fields={'final_transcript': True}, created_at=now-timedelta(minutes=2),
+        ))
+        db_session.add(TaskStatusHistory(
+            task_id=task.id, changed_by_id=actor_id,
+            old_status=TaskStatusEnum.IN_PROGRESS, new_status=TaskStatusEnum.COMPLETED,
+            changed_at=now,
+        ))
+    db_session.commit()
+    organization_id = job.organization_id
+    db_session.expire_all()
+    statements = []
+    def capture(conn, cursor, statement, params, context, many):
+        statements.append((statement, params))
+    event.listen(db_session.bind, 'before_cursor_execute', capture)
+    try:
+        result = metrics_service.MetricsService(db_session).get_admin_metrics(
+            status=None, assignee_id=None, upload_job_id=None, language=None,
+            date_from=None, date_to=None, organization_id=organization_id,
+        )
+        payload = result.model_dump(mode='json')
+    finally:
+        event.remove(db_session.bind, 'before_cursor_execute', capture)
+    assert payload['overview']['total_tasks'] == 40
+    assert payload['overview']['scored_pairs'] == 40
+    assert len(statements) == 7
+    assert sum('annotation_tasks.final_transcript' in sql.split('FROM')[0] for sql, _ in statements) == 1
+    for sql, params in statements:
+        assert len(params) < 30, 'Task IDs were expanded into a scope-sized IN list'
+        assert 'previous_values' not in sql
+        assert 'new_values' not in sql
+        assert 'task_status_history.comment' not in sql
+    person = next(u for u in result.user_metrics if u.user_id == actor_id)
+    assert person.task_audit_events == 40
+    assert person.completed_tasks_in_period == 40
+    assert person.average_completion_minutes == 2.0
+
+
+def test_cached_metrics_still_checks_current_account_access(client, auth_headers, db_session, seed_users):
+    assert client.get('/api/v1/metrics/admin', headers=auth_headers['admin']).status_code == 200
+    assert client.get('/api/v1/metrics/admin', headers=auth_headers['annotator']).status_code == 403
+    seed_users['admin'].is_active = False
+    db_session.commit()
+    assert client.get('/api/v1/metrics/admin', headers=auth_headers['admin']).status_code == 401

@@ -880,6 +880,7 @@ export async function fetchAdminMetrics(
     dateFrom?: string | null;
     dateTo?: string | null;
     organizationId?: string | null;
+    signal?: AbortSignal;
   } = {}
 ): Promise<AdminMetricsResponse> {
   const query = new URLSearchParams();
@@ -891,11 +892,38 @@ export async function fetchAdminMetrics(
   if (params.dateTo) query.set("date_to", params.dateTo);
   const suffix = query.toString();
   const headers = params.organizationId ? { "X-Organization-ID": params.organizationId } : undefined;
-  return request<AdminMetricsResponse>(
-    `/metrics/admin${suffix ? `?${suffix}` : ""}`,
-    { method: "GET", headers },
-    token
-  );
+  const controller = new AbortController();
+  const cancel = () => controller.abort(params.signal?.reason);
+  if (params.signal?.aborted) cancel();
+  else params.signal?.addEventListener("abort", cancel, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 30_000);
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(controller.signal.reason);
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return await Promise.race([
+      request<AdminMetricsResponse>(
+        `/metrics/admin${suffix ? `?${suffix}` : ""}`,
+        { method: "GET", headers, signal: controller.signal },
+        token
+      ),
+      aborted,
+    ]);
+  } catch (error) {
+    if (timedOut) throw new APIError("Loading metrics timed out. Please retry or narrow your filters.", 504, null);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener("abort", onAbort);
+    params.signal?.removeEventListener("abort", cancel);
+  }
 }
 
 export async function fetchPeopleActivity(
