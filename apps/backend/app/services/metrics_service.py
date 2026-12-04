@@ -45,6 +45,14 @@ from app.services.organization_service import DEFAULT_ORGANIZATION_ID
 
 LOW_CONFIDENCE_THRESHOLD = 0.8
 MAX_HEARTBEAT_SECONDS = 300
+PENDING_ANNOTATION_STATUSES = {
+    TaskStatusEnum.NOT_STARTED, TaskStatusEnum.IN_PROGRESS, TaskStatusEnum.REJECTED,
+}
+SUBMISSION_STATUSES = {TaskStatusEnum.COMPLETED, TaskStatusEnum.NEEDS_REVIEW}
+TAGGER_WORK_ACTIONS = {
+    "START_TASK", "UPDATE_TASK", "UPDATE_TRANSCRIPT", "UPDATE_METADATA", "UPDATE_NOTES",
+    "UPDATE_PII_ANNOTATIONS", "UPDATE_QUESTIONNAIRE_ANSWERS", "MASK_PII_AUDIO",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -883,10 +891,10 @@ class MetricsService:
 
         pii_metrics = self._build_pii_metrics(tasks)
         masking_metrics, worst_masking_tasks, masking_interval_drilldowns = self._build_masking_metrics(tasks)
-        tagger_metrics = self._build_tagger_metrics(tasks)
         user_metrics = self._build_user_metrics(
             tasks,
             task_filters=filters,
+            restrict_activity_to_tasks=any((status, assignee_id, upload_job_id, language, date_from, date_to)),
             organization_id=organization_id,
             date_from=date_from,
             date_to=date_to,
@@ -943,7 +951,15 @@ class MetricsService:
             model_benchmarks=model_benchmarks,
             pii_metrics=pii_metrics,
             masking_metrics=masking_metrics,
-            tagger_metrics=tagger_metrics,
+            tagger_metrics=[
+                TaggerMetric(
+                    user_id=user.user_id, user_name=user.user_name, user_email=user.user_email,
+                    tasks_touched=user.tasks_touched, completed_tasks=user.completed_tasks,
+                    reviewed_tasks=user.reviewed_tasks, approved_tasks=user.approved_tasks,
+                    pii_annotations=user.pii_annotations,
+                )
+                for user in user_metrics if user.tasks_touched
+            ],
             user_metrics=user_metrics,
             worst_tasks=task_metrics[:25],
             worst_masking_tasks=worst_masking_tasks[:25],
@@ -1022,9 +1038,9 @@ class MetricsService:
         if language:
             filters.append(AnnotationTask.language == language)
         if date_from:
-            filters.append(AnnotationTask.updated_at >= datetime.combine(date_from, datetime.min.time(), tzinfo=timezone.utc))
+            filters.append(AnnotationTask.updated_at >= _local_day_start_utc(date_from, _report_timezone()))
         if date_to:
-            filters.append(AnnotationTask.updated_at <= datetime.combine(date_to, datetime.max.time(), tzinfo=timezone.utc))
+            filters.append(AnnotationTask.updated_at <= _local_day_end_utc(date_to, _report_timezone()))
         return filters
 
     def _build_pii_metrics(self, tasks: list[_MetricsTask]) -> PIIMetrics:
@@ -1238,69 +1254,18 @@ class MetricsService:
             interval_metrics,
         )
 
-    def _build_tagger_metrics(self, tasks: list[_MetricsTask]) -> list[TaggerMetric]:
-        grouped: dict[str | None, dict[str, Any]] = defaultdict(
-            lambda: {
-                "user_id": None,
-                "user_name": None,
-                "user_email": None,
-                "tasks_touched": 0,
-                "completed_tasks": 0,
-                "reviewed_tasks": 0,
-                "approved_tasks": 0,
-                "pii_annotations": 0,
-            }
-        )
-
-        for task in tasks:
-            key = task.last_tagger_id
-            if not key:
-                continue
-            item = grouped[key]
-            item["user_id"] = task.last_tagger_id
-            item["user_name"] = task.last_tagger.full_name if task.last_tagger else None
-            item["user_email"] = task.last_tagger.email if task.last_tagger else None
-            item["tasks_touched"] += 1
-            item["pii_annotations"] += len(task.pii_annotations or [])
-            if task.status in {TaskStatusEnum.COMPLETED, TaskStatusEnum.NEEDS_REVIEW}:
-                item["completed_tasks"] += 1
-            if task.status == TaskStatusEnum.REVIEWED:
-                item["reviewed_tasks"] += 1
-            if task.status == TaskStatusEnum.APPROVED:
-                item["approved_tasks"] += 1
-
-        metrics = [TaggerMetric(**item) for item in grouped.values()]
-        metrics.sort(key=lambda item: item.tasks_touched, reverse=True)
-        return metrics
-
     def _build_user_metrics(
         self,
         tasks: list[_MetricsTask],
         *,
         task_filters: list[Any],
+        restrict_activity_to_tasks: bool,
         organization_id: str,
         date_from: date | None,
         date_to: date | None,
     ) -> list[UserProductivityMetric]:
-        users = list(
-            self.db.execute(
-                select(User)
-                .options(load_only(
-                    User.id, User.full_name, User.email, User.role, User.is_active,
-                    User.last_login_at, User.last_activity_at, User.active_session_started_at,
-                ))
-                .join(OrganizationMembership, OrganizationMembership.user_id == User.id)
-                .where(OrganizationMembership.organization_id == organization_id)
-                .where(OrganizationMembership.is_active.is_(True))
-                .order_by(User.full_name.asc())
-            )
-            .scalars()
-            .all()
-        )
-        # Join the indexed task scope instead of generating tens of thousands
-        # of bind parameters and loading historical annotation JSON payloads.
+        # Join the indexed task scope without fetching historical annotation JSON.
         task_scope = select(AnnotationTask.id).where(and_(*task_filters))
-        user_ids = [user.id for user in users]
         now = datetime.now(timezone.utc)
 
         assigned_task_counts: Counter[str] = Counter()
@@ -1312,34 +1277,29 @@ class MetricsService:
         completed_period_task_ids: dict[str, set[str]] = defaultdict(set)
         completed_today_task_ids: dict[str, set[str]] = defaultdict(set)
         pii_annotation_counts: Counter[str] = Counter()
-        period_start = (
-            datetime.combine(date_from, datetime.min.time(), tzinfo=timezone.utc) if date_from else None
-        )
-        period_end = datetime.combine(date_to, datetime.max.time(), tzinfo=timezone.utc) if date_to else None
-        today_start = datetime.combine(now.date(), datetime.min.time(), tzinfo=timezone.utc)
-        today_end = datetime.combine(now.date(), datetime.max.time(), tzinfo=timezone.utc)
+        report_timezone = _report_timezone()
+        period_start = _local_day_start_utc(date_from, report_timezone) if date_from else None
+        period_end = _local_day_end_utc(date_to, report_timezone) if date_to else None
+        today = now.astimezone(report_timezone).date()
+        today_start = _local_day_start_utc(today, report_timezone)
+        today_end = _local_day_end_utc(today, report_timezone)
 
         for task in tasks:
             if task.assignee_id:
                 assigned_task_counts[task.assignee_id] += 1
-                if task.status != TaskStatusEnum.APPROVED:
+                if task.status in PENDING_ANNOTATION_STATUSES:
                     open_assigned_task_counts[task.assignee_id] += 1
             if task.last_tagger_id:
+                # PII is the current inventory on the latest editor's tasks.
                 touched_task_ids[task.last_tagger_id].add(task.id)
                 pii_annotation_counts[task.last_tagger_id] += len(task.pii_annotations or [])
-                if task.status in {TaskStatusEnum.COMPLETED, TaskStatusEnum.NEEDS_REVIEW}:
-                    completed_task_ids[task.last_tagger_id].add(task.id)
-                if task.status == TaskStatusEnum.REVIEWED:
-                    reviewed_task_ids[task.last_tagger_id].add(task.id)
-                if task.status == TaskStatusEnum.APPROVED:
-                    approved_task_ids[task.last_tagger_id].add(task.id)
 
         audit_logs = []
         status_history = []
         if tasks:
             audit_logs = list(
                 self.db.execute(
-                    select(TaskAuditLog.actor_user_id, TaskAuditLog.task_id, TaskAuditLog.created_at)
+                    select(TaskAuditLog.actor_user_id, TaskAuditLog.task_id, TaskAuditLog.created_at, TaskAuditLog.action)
                     .where(TaskAuditLog.task_id.in_(task_scope))
                     .order_by(TaskAuditLog.created_at.asc())
                 ).all()
@@ -1350,61 +1310,84 @@ class MetricsService:
                         TaskStatusHistory.changed_by_id, TaskStatusHistory.task_id,
                         TaskStatusHistory.new_status, TaskStatusHistory.changed_at,
                     )
-                    .where(TaskStatusHistory.task_id.in_(task_scope))
+                    .where(
+                        TaskStatusHistory.task_id.in_(task_scope),
+                        TaskStatusHistory.old_status.is_not(None),
+                        TaskStatusHistory.old_status != TaskStatusHistory.new_status,
+                        TaskStatusHistory.new_status != TaskStatusEnum.NOT_STARTED,
+                    )
                     .order_by(TaskStatusHistory.changed_at.asc())
                 ).all()
             )
 
         task_audit_counts: Counter[str] = Counter()
-        activity_times: dict[tuple[str, str], list[datetime]] = defaultdict(list)
+        first_activity: dict[tuple[str, str], datetime] = {}
         for log in audit_logs:
             task_audit_counts[log.actor_user_id] += 1
-            touched_task_ids[log.actor_user_id].add(log.task_id)
-            activity_times[(log.actor_user_id, log.task_id)].append(log.created_at)
+            if log.action in TAGGER_WORK_ACTIONS:
+                touched_task_ids[log.actor_user_id].add(log.task_id)
+                first_activity.setdefault((log.actor_user_id, log.task_id), _as_aware_utc(log.created_at))
 
-        terminal_statuses = {
-            TaskStatusEnum.COMPLETED,
-            TaskStatusEnum.NEEDS_REVIEW,
-            TaskStatusEnum.REVIEWED,
-            TaskStatusEnum.APPROVED,
+        recorded_stages = {
+            # Completed and Needs Review represent the same submission stage.
+            TaskStatusEnum.COMPLETED: completed_task_ids,
+            TaskStatusEnum.REVIEWED: reviewed_task_ids,
+            TaskStatusEnum.APPROVED: approved_task_ids,
         }
-        for history in status_history:
-            touched_task_ids[history.changed_by_id].add(history.task_id)
-            activity_times[(history.changed_by_id, history.task_id)].append(history.changed_at)
-            if history.new_status in {TaskStatusEnum.COMPLETED, TaskStatusEnum.NEEDS_REVIEW}:
-                completed_task_ids[history.changed_by_id].add(history.task_id)
-            if history.new_status == TaskStatusEnum.REVIEWED:
-                reviewed_task_ids[history.changed_by_id].add(history.task_id)
-            if history.new_status == TaskStatusEnum.APPROVED:
-                approved_task_ids[history.changed_by_id].add(history.task_id)
-
-            changed_at = _as_aware_utc(history.changed_at)
-            if history.new_status in terminal_statuses and changed_at:
-                if _datetime_in_window(changed_at, period_start, period_end):
-                    completed_period_task_ids[history.changed_by_id].add(history.task_id)
-                if today_start <= changed_at <= today_end:
-                    completed_today_task_ids[history.changed_by_id].add(history.task_id)
+        tasks_with_stage: dict[TaskStatusEnum, set[str]] = defaultdict(set)
         turnaround_minutes: dict[str, list[float]] = defaultdict(list)
         for history in status_history:
-            if history.new_status not in terminal_statuses:
+            actor_id = history.changed_by_id
+            task_id = history.task_id
+            touched_task_ids[actor_id].add(task_id)
+            key = (actor_id, task_id)
+            changed_at = _as_aware_utc(history.changed_at)
+            start = first_activity.get(key)
+            if start is None or changed_at < start:
+                first_activity[key] = changed_at
+            stage = TaskStatusEnum.COMPLETED if history.new_status in SUBMISSION_STATUSES else history.new_status
+            if stage not in recorded_stages:
                 continue
-            end_time = _as_aware_utc(history.changed_at)
-            if end_time is None:
+            tasks_with_stage[stage].add(task_id)
+            actor_stage_tasks = recorded_stages[stage][actor_id]
+            if task_id in actor_stage_tasks:
                 continue
-            candidates = [
-                _as_aware_utc(activity_time)
-                for activity_time in activity_times[(history.changed_by_id, history.task_id)]
-            ]
-            candidates = [
-                activity_time
-                for activity_time in candidates
-                if activity_time is not None and activity_time < end_time
-            ]
-            if not candidates:
+            actor_stage_tasks.add(task_id)
+            if stage != TaskStatusEnum.COMPLETED:
                 continue
-            minutes = _minutes_between(min(candidates), end_time)
-            if minutes is not None:
-                turnaround_minutes[history.changed_by_id].append(minutes)
+            # Attribute each person's first submission of this task to its actual day.
+            if _datetime_in_window(changed_at, period_start, period_end):
+                completed_period_task_ids[actor_id].add(task_id)
+            if today_start <= changed_at <= today_end:
+                completed_today_task_ids[actor_id].add(task_id)
+            if start is not None and start < changed_at:
+                turnaround_minutes[actor_id].append(_minutes_between(start, changed_at))
+
+        # Older rows can lack a stage transition. Preserve snapshot counts when
+        # only the latest editor is known, without imputing a submission date.
+        for task in tasks:
+            stage = TaskStatusEnum.COMPLETED if task.status in SUBMISSION_STATUSES else task.status
+            if task.last_tagger_id and stage in recorded_stages and task.id not in tasks_with_stage[stage]:
+                recorded_stages[stage][task.last_tagger_id].add(task.id)
+
+        # Include historical contributors even if their membership has since ended.
+        active_member_ids = select(OrganizationMembership.user_id).where(
+            OrganizationMembership.organization_id == organization_id,
+            OrganizationMembership.is_active.is_(True),
+        )
+        users = list(self.db.scalars(
+            select(User)
+            .options(load_only(
+                User.id, User.full_name, User.email, User.role, User.is_active,
+                User.last_login_at, User.last_activity_at, User.active_session_started_at,
+            ))
+            .where(or_(
+                User.id.in_(active_member_ids), User.id.in_(tuple(touched_task_ids)),
+                User.id.in_(tuple(assigned_task_counts)),
+            ))
+            .order_by(User.full_name.asc())
+        ))
+        user_ids = [user.id for user in users]
 
         security_events = []
         if user_ids:
@@ -1431,14 +1414,14 @@ class MetricsService:
             security_event_counts[event.actor_user_id] = event.event_count
             high_risk_security_event_counts[event.actor_user_id] = event.high_count
 
-        activity_stats: dict[str, dict[str, int]] = defaultdict(
-            lambda: {"active_seconds": 0, "task_active_seconds": 0, "idle_seconds": 0}
-        )
+        activity_stats: dict[str, Counter[str]] = defaultdict(Counter)
         if user_ids:
             activity_filters = [
                 UserActivityEntry.organization_id == organization_id,
                 UserActivityEntry.user_id.in_(user_ids),
             ]
+            if restrict_activity_to_tasks:
+                activity_filters.append(UserActivityEntry.task_id.in_(task_scope))
             if period_start:
                 activity_filters.append(UserActivityEntry.started_at >= period_start)
             if period_end:
@@ -1446,27 +1429,22 @@ class MetricsService:
             activity_rows = self.db.execute(
                 select(
                     UserActivityEntry.user_id,
-                    func.coalesce(func.sum(UserActivityEntry.active_seconds), 0).label("active_seconds"),
-                    func.coalesce(func.sum(UserActivityEntry.idle_seconds), 0).label("idle_seconds"),
-                    func.coalesce(
-                        func.sum(
-                            case(
-                                (UserActivityEntry.task_id.is_not(None), UserActivityEntry.active_seconds),
-                                else_=0,
-                            )
-                        ),
-                        0,
-                    ).label("task_active_seconds"),
+                    UserActivityEntry.task_id,
+                    func.sum(UserActivityEntry.active_seconds).label("active_seconds"),
+                    func.sum(UserActivityEntry.idle_seconds).label("idle_seconds"),
                 )
                 .where(and_(*activity_filters))
-                .group_by(UserActivityEntry.user_id)
-            ).all()
+                .group_by(UserActivityEntry.user_id, UserActivityEntry.task_id)
+            )
             for row in activity_rows:
-                activity_stats[row.user_id] = {
-                    "active_seconds": int(row.active_seconds or 0),
-                    "idle_seconds": int(row.idle_seconds or 0),
-                    "task_active_seconds": int(row.task_active_seconds or 0),
-                }
+                stats = activity_stats[row.user_id]
+                stats["active_seconds"] += row.active_seconds
+                stats["idle_seconds"] += row.idle_seconds
+                if row.task_id is not None:
+                    stats["task_active_seconds"] += row.active_seconds
+                if row.active_seconds > 0 and row.task_id in completed_period_task_ids[row.user_id]:
+                    stats["tracked_submissions"] += 1
+                    stats["submission_active_seconds"] += row.active_seconds
 
         metrics: list[UserProductivityMetric] = []
         for user in users:
@@ -1479,10 +1457,8 @@ class MetricsService:
             idle_seconds = stats["idle_seconds"]
             total_tracked_seconds = active_seconds + idle_seconds
             completed_in_period = len(completed_period_task_ids[user.id])
-            if not period_start and not period_end:
-                completed_in_period = max(completed_in_period, len(completed_task_ids[user.id]))
-            active_seconds_for_segment_metrics = task_active_seconds or active_seconds
-            active_hours_for_efficiency = active_seconds_for_segment_metrics / 3600
+            tracked_submissions = stats["tracked_submissions"]
+            submission_active_seconds = stats["submission_active_seconds"]
             metrics.append(
                 UserProductivityMetric(
                     user_id=user.id,
@@ -1515,15 +1491,12 @@ class MetricsService:
                     tracked_total_minutes=int(round(total_tracked_seconds / 60)),
                     completed_tasks_in_period=completed_in_period,
                     completed_tasks_today=len(completed_today_task_ids[user.id]),
-                    average_active_minutes_per_segment=round(
-                        (active_seconds_for_segment_metrics / 60) / completed_in_period,
-                        1,
-                    )
-                    if completed_in_period and active_seconds_for_segment_metrics
-                    else None,
-                    efficiency_segments_per_active_hour=round(completed_in_period / active_hours_for_efficiency, 2)
-                    if completed_in_period and active_hours_for_efficiency
-                    else None,
+                    tracked_submissions=tracked_submissions,
+                    submission_active_seconds=submission_active_seconds,
+                    average_active_minutes_per_segment=round(submission_active_seconds / 60 / tracked_submissions, 1)
+                    if tracked_submissions else None,
+                    efficiency_segments_per_active_hour=round(tracked_submissions * 3600 / submission_active_seconds, 2)
+                    if tracked_submissions else None,
                     focus_rate=round(active_seconds / total_tracked_seconds, 4) if total_tracked_seconds else None,
                 )
             )

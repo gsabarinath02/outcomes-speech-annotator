@@ -1056,7 +1056,7 @@ def test_admin_metrics_include_user_productivity_and_session_metrics(
     )
     db_session.commit()
 
-    response = client.get("/api/v1/metrics/admin?language=en", headers=auth_headers["admin"])
+    response = client.get("/api/v1/metrics/admin", headers=auth_headers["admin"])
     assert response.status_code == 200
     user_metrics = {item["user_email"]: item for item in response.json()["user_metrics"]}
     annotator_metrics = user_metrics["annotator@test.com"]
@@ -1083,6 +1083,13 @@ def test_admin_metrics_include_user_productivity_and_session_metrics(
     assert annotator_metrics["average_active_minutes_per_segment"] == 10
     assert annotator_metrics["efficiency_segments_per_active_hour"] == 6
     assert annotator_metrics["focus_rate"] == 0.8333
+    assert annotator_metrics["tracked_submissions"] == 1
+    assert annotator_metrics["submission_active_seconds"] == 600
+
+    filtered = client.get("/api/v1/metrics/admin?language=en", headers=auth_headers["admin"]).json()
+    person = next(item for item in filtered["user_metrics"] if item["user_id"] == annotator.id)
+    assert person["tracked_active_minutes"] == 10
+    assert person["tracked_submissions"] == 1
 
 
 def test_activity_heartbeat_records_time_against_authorized_task(
@@ -1445,7 +1452,7 @@ def test_admin_metrics_reads_tasks_once_and_omits_audit_payloads(db_session, see
             last_tagger_id=actor_id,
         )
         db_session.add(TaskAuditLog(
-            task_id=task.id, actor_user_id=actor_id, action='SAVE',
+            task_id=task.id, actor_user_id=actor_id, action='UPDATE_TASK',
             previous_values={'final_transcript': 'large historical text ' * 200},
             new_values={'final_transcript': 'large historical text ' * 200},
             changed_fields={'final_transcript': True}, created_at=now-timedelta(minutes=2),
@@ -1491,3 +1498,77 @@ def test_cached_metrics_still_checks_current_account_access(client, auth_headers
     seed_users['admin'].is_active = False
     db_session.commit()
     assert client.get('/api/v1/metrics/admin', headers=auth_headers['admin']).status_code == 401
+
+
+def test_tagger_and_productivity_reconcile_started_submitted_and_pending_tasks(
+    client, auth_headers, db_session, seed_users, monkeypatch,
+):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # Dec 4 in Kolkata, Dec 3 in UTC.
+            return cls(2026, 12, 3, 20, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(metrics_service, "datetime", Clock)
+    monkeypatch.setattr(metrics_service, "_report_timezone", lambda: metrics_service.ZoneInfo("Asia/Kolkata"))
+    admin, tagger, reviewer = (seed_users[key] for key in ("admin", "annotator", "reviewer"))
+    job = _create_metrics_upload_job(db_session, admin)
+    now = Clock.now(timezone.utc)
+    tasks = []
+    for external_id, status, last_tagger in (
+        ("STARTED-ONLY", TaskStatusEnum.IN_PROGRESS, None),
+        ("SUBMITTED", TaskStatusEnum.COMPLETED, tagger.id),
+        ("REVIEWED", TaskStatusEnum.REVIEWED, reviewer.id),
+        ("RETURNED", TaskStatusEnum.REJECTED, reviewer.id),
+    ):
+        task = _create_metrics_task(
+            db_session, upload_job=job, external_id=external_id,
+            final_transcript="", variants=[], status=status, last_tagger_id=last_tagger,
+        )
+        task.assignee_id = tagger.id
+        task.updated_at = now
+        tasks.append(task)
+        db_session.add(TaskAuditLog(
+            task_id=task.id, actor_user_id=admin.id, action="BULK_DURATION_SPLIT_ASSIGNEE",
+            created_at=now - timedelta(hours=4),
+        ))
+    for task in tasks[:3]:
+        db_session.add(TaskStatusHistory(
+            task_id=task.id, changed_by_id=tagger.id, old_status=TaskStatusEnum.NOT_STARTED,
+            new_status=TaskStatusEnum.IN_PROGRESS, changed_at=now - timedelta(minutes=20),
+        ))
+    for task in tasks[1:3]:
+        db_session.add(TaskStatusHistory(
+            task_id=task.id, changed_by_id=tagger.id, old_status=TaskStatusEnum.IN_PROGRESS,
+            new_status=TaskStatusEnum.COMPLETED, changed_at=now - timedelta(minutes=10),
+        ))
+    db_session.add(TaskStatusHistory(
+        task_id=tasks[2].id, changed_by_id=reviewer.id, old_status=TaskStatusEnum.COMPLETED,
+        new_status=TaskStatusEnum.REVIEWED, changed_at=now - timedelta(minutes=5),
+    ))
+    db_session.add(UserActivityEntry(
+        organization_id=job.organization_id, user_id=tagger.id, task_id=tasks[1].id,
+        active_seconds=90, idle_seconds=0, started_at=now-timedelta(minutes=12),
+        ended_at=now-timedelta(minutes=10),
+    ))
+    db_session.commit()
+
+    response = client.get(
+        "/api/v1/metrics/admin?date_from=2026-12-04&date_to=2026-12-04",
+        headers=auth_headers["admin"],
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    taggers = {row["user_id"]: row for row in payload["tagger_metrics"]}
+    people = {row["user_id"]: row for row in payload["user_metrics"]}
+    assert admin.id not in taggers
+    assert taggers[tagger.id]["tasks_touched"] == people[tagger.id]["tasks_touched"] == 3
+    assert taggers[tagger.id]["completed_tasks"] == people[tagger.id]["completed_tasks"] == 2
+    assert people[tagger.id]["open_assigned_tasks"] == 2
+    assert people[tagger.id]["completed_tasks_today"] == 2
+    assert people[tagger.id]["completed_tasks_in_period"] == 2
+    assert people[tagger.id]["tracked_submissions"] == 1
+    assert people[tagger.id]["average_active_minutes_per_segment"] == 1.5
+    assert people[tagger.id]["efficiency_segments_per_active_hour"] == 40
+    assert taggers[reviewer.id]["reviewed_tasks"] == 1
+    assert people[reviewer.id]["completed_tasks_today"] == 0

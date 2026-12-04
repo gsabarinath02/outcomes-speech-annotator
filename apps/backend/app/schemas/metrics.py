@@ -172,6 +172,8 @@ class UserProductivityMetric(BaseModel):
     tracked_total_minutes: int
     completed_tasks_in_period: int
     completed_tasks_today: int
+    tracked_submissions: int = 0
+    submission_active_seconds: int = 0
     average_active_minutes_per_segment: float | None
     efficiency_segments_per_active_hour: float | None
     focus_rate: float | None

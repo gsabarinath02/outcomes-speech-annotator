@@ -678,6 +678,8 @@ export interface UserProductivityMetric {
   tracked_total_minutes: number;
   completed_tasks_in_period: number;
   completed_tasks_today: number;
+  tracked_submissions?: number;
+  submission_active_seconds?: number;
   average_active_minutes_per_segment: number | null;
   efficiency_segments_per_active_hour: number | null;
   focus_rate: number | null;
