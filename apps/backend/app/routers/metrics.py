@@ -14,8 +14,10 @@ from app.schemas.metrics import (
     ActivityHeartbeatRequest,
     ActivityHeartbeatResponse,
     AdminMetricsResponse,
+    DeliveryMetricsResponse,
     PeopleActivityResponse,
 )
+from app.services.delivery_metrics_service import get_delivery_metrics
 from app.services.errors import ServiceError
 from app.services.metrics_service import MetricsService
 
@@ -69,6 +71,17 @@ def get_admin_metrics(
             organization_id=organization.id,
         ),
     )
+
+
+@router.get("/admin/delivery", response_model=DeliveryMetricsResponse)
+def get_admin_delivery(
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    db: Session = Depends(get_db_session),
+    _: User = Depends(require_roles(RoleEnum.ADMIN)),
+    organization: Organization = Depends(get_current_organization),
+):
+    return get_delivery_metrics(db, organization.id, date_from, date_to)
 
 
 @router.get("/people-activity", response_model=PeopleActivityResponse)

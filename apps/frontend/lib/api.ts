@@ -1,6 +1,7 @@
 import type {
   AdminUser,
   AdminMetricsResponse,
+  DeliveryMetricsResponse,
   ActivityHeartbeatRequest,
   ActivityHeartbeatResponse,
   AudioMaskInterval,
@@ -924,6 +925,23 @@ export async function fetchAdminMetrics(
     controller.signal.removeEventListener("abort", onAbort);
     params.signal?.removeEventListener("abort", cancel);
   }
+}
+
+export function fetchDeliveryMetrics(
+  token: string,
+  organizationId: string | null | undefined,
+  dateFrom: string,
+  dateTo: string,
+  signal: AbortSignal
+): Promise<DeliveryMetricsResponse> {
+  const query = new URLSearchParams();
+  if (dateFrom) query.set("date_from", dateFrom);
+  if (dateTo) query.set("date_to", dateTo);
+  return request<DeliveryMetricsResponse>(
+    `/metrics/admin/delivery?${query}`,
+    { method: "GET", headers: organizationId ? { "X-Organization-ID": organizationId } : undefined, signal },
+    token
+  );
 }
 
 export async function fetchPeopleActivity(

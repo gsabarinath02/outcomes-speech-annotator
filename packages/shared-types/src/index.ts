@@ -1049,3 +1049,39 @@ export interface OrganizationDeleteResponse {
 export interface OrganizationMemberListResponse {
   items: OrganizationMembership[];
 }
+
+export interface DeliveryBacklog {
+  total: number;
+  days_0_to_6: number;
+  days_7_to_29: number;
+  days_30_plus: number;
+  age_unknown: number;
+  oldest_days: number | null;
+  overdue: number;
+  due_today: number;
+  without_deadline: number;
+}
+
+export interface DeliveryDay {
+  date: string;
+  submitted: number;
+  on_time: number;
+  late: number;
+  without_deadline: number;
+}
+
+export interface DeliveryMetricsResponse {
+  date_from: string;
+  date_to: string;
+  as_of: string;
+  timezone: string;
+  batches: { id: string; name: string; imported_at: string | null }[];
+  groups: {
+    user_id: string | null;
+    user_name: string;
+    batch_id: string;
+    backlog: DeliveryBacklog;
+    daily: DeliveryDay[];
+    deadlines: { date: string; pending: number }[];
+  }[];
+}

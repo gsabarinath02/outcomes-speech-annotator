@@ -37,7 +37,11 @@ async def admit_database_request(request: Request):
         yield
         return
     slots = request.app.state.database_request_slots
-    metrics_slots = request.app.state.metrics_request_slots if path == settings.api_v1_prefix + "/metrics/admin" else None
+    metrics_paths = {"/metrics/admin", "/metrics/admin/delivery"}
+    metrics_slots = (
+        request.app.state.metrics_request_slots
+        if path.removeprefix(settings.api_v1_prefix) in metrics_paths else None
+    )
     metrics_acquired = False
     database_acquired = False
     try:

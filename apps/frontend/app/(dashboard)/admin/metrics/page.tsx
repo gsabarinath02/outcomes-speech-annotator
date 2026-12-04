@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AnimatedMetricNumber } from "@/components/animated-metric-number";
 import { useAuth } from "@/components/auth-provider";
 import { StatusBadge } from "@/components/status-badge";
+import { TaggerDelivery } from "@/components/tagger-delivery";
 import {
   APIError,
   createPIILabel,
@@ -455,6 +456,10 @@ export default function AdminMetricsPage() {
       {message ? (
         <div className="rounded-xl border border-[#bbf7d0] bg-[#f0fdf4] px-4 py-3 text-sm text-[#166534]">{message}</div>
       ) : null}
+
+      {accessToken && (
+        <TaggerDelivery key={activeOrganizationId ?? "default"} token={accessToken} organizationId={activeOrganizationId} />
+      )}
 
       <section className="space-y-3">
         <SectionHeading

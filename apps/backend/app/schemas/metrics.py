@@ -273,3 +273,52 @@ class AdminMetricsResponse(BaseModel):
     worst_tasks: list[WorstTaskMetric]
     worst_masking_tasks: list[MaskingTaskMetric]
     masking_interval_drilldowns: list[MaskingIntervalMetric]
+
+
+class DeliveryBacklog(BaseModel):
+    total: int = 0
+    days_0_to_6: int = 0
+    days_7_to_29: int = 0
+    days_30_plus: int = 0
+    age_unknown: int = 0
+    oldest_days: int | None = None
+    overdue: int = 0
+    due_today: int = 0
+    without_deadline: int = 0
+
+
+class DeliveryDeadline(BaseModel):
+    date: date
+    pending: int
+
+
+class DeliveryDay(BaseModel):
+    date: date
+    submitted: int
+    on_time: int
+    late: int
+    without_deadline: int
+
+
+class DeliveryBatch(BaseModel):
+    id: str
+    name: str
+    imported_at: datetime | None
+
+
+class DeliveryGroup(BaseModel):
+    user_id: str | None
+    user_name: str = ""
+    batch_id: str
+    backlog: DeliveryBacklog = Field(default_factory=DeliveryBacklog)
+    daily: list[DeliveryDay] = Field(default_factory=list)
+    deadlines: list[DeliveryDeadline] = Field(default_factory=list)
+
+
+class DeliveryMetricsResponse(BaseModel):
+    date_from: date
+    date_to: date
+    as_of: date
+    timezone: str
+    batches: list[DeliveryBatch]
+    groups: list[DeliveryGroup]

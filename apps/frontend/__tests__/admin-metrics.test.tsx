@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import AdminMetricsPage from "@/app/(dashboard)/admin/metrics/page";
@@ -8,12 +8,14 @@ const {
   createPIILabel,
   fetchAdminMetrics,
   fetchAdminPIILabels,
+  fetchDeliveryMetrics,
   fetchUsers,
   updatePIILabel,
 } = vi.hoisted(() => ({
   createPIILabel: vi.fn(),
   fetchAdminMetrics: vi.fn(),
   fetchAdminPIILabels: vi.fn(),
+  fetchDeliveryMetrics: vi.fn(),
   fetchUsers: vi.fn(),
   updatePIILabel: vi.fn(),
 }));
@@ -43,12 +45,17 @@ vi.mock("@/lib/api", () => ({
   createPIILabel: (...args: unknown[]) => createPIILabel(...args),
   fetchAdminMetrics: (...args: unknown[]) => fetchAdminMetrics(...args),
   fetchAdminPIILabels: (...args: unknown[]) => fetchAdminPIILabels(...args),
+  fetchDeliveryMetrics: (...args: unknown[]) => fetchDeliveryMetrics(...args),
   fetchUsers: (...args: unknown[]) => fetchUsers(...args),
   updatePIILabel: (...args: unknown[]) => updatePIILabel(...args),
 }));
 
 describe("AdminMetricsPage", () => {
   beforeEach(() => {
+    fetchDeliveryMetrics.mockResolvedValue({
+      as_of: "2026-12-04", date_from: "2026-12-03", date_to: "2026-12-04",
+      timezone: "Asia/Kolkata", batches: [], groups: [],
+    });
     fetchUsers.mockResolvedValue({
       items: [
         {
@@ -311,6 +318,43 @@ describe("AdminMetricsPage", () => {
 
     expect(await screen.findByText("Model Accuracy")).toBeInTheDocument();
     expect(screen.getAllByTestId("animated-metric-number").length).toBeGreaterThan(8);
+  });
+
+  it("scopes daily totals and pending deadlines to a selected person and batch", async () => {
+    const backlog = {
+      total: 1, days_0_to_6: 0, days_7_to_29: 1, days_30_plus: 0, age_unknown: 0,
+      oldest_days: 8, overdue: 1, due_today: 0, without_deadline: 0,
+    };
+    fetchDeliveryMetrics.mockResolvedValueOnce({
+      as_of: "2026-12-04", date_from: "2026-12-03", date_to: "2026-12-04", timezone: "Asia/Kolkata",
+      batches: [{ id: "batch-1", name: "Batch One" }, { id: "batch-2", name: "Batch Two" }],
+      groups: [
+        {
+          user_id: "person-1", user_name: "First Person", batch_id: "batch-1", backlog,
+          daily: [{ date: "2026-12-04", submitted: 3, on_time: 2, late: 1, without_deadline: 0 }],
+          deadlines: [{ date: "2026-12-02", pending: 1 }],
+        },
+        {
+          user_id: "person-2", user_name: "Second Person", batch_id: "batch-2", backlog,
+          daily: [{ date: "2026-12-04", submitted: 5, on_time: 0, late: 0, without_deadline: 5 }],
+          deadlines: [{ date: "2026-12-01", pending: 1 }],
+        },
+      ],
+    });
+    render(<AdminMetricsPage />);
+
+    const section = within(await screen.findByRole("region", { name: "Tagger Delivery" }));
+    await section.findByRole("button", { name: "Batch One" });
+    const dailyRow = () => section.getByRole("row", { name: /^2026-12-04 / });
+    expect(within(dailyRow()).getAllByRole("cell")[0]).toHaveTextContent("8");
+    fireEvent.click(section.getByRole("button", { name: "Batch One" }));
+    expect(section.getByLabelText("Person")).toHaveValue("person-1");
+    expect(section.getByLabelText("Batch")).toHaveValue("batch-1");
+    expect(section.queryByRole("button", { name: "Batch Two" })).toBeNull();
+    expect(within(dailyRow()).getAllByRole("cell")[0]).toHaveTextContent("3");
+    expect(section.getByRole("row", { name: "2026-12-03 0 0 0 0" })).toBeInTheDocument();
+    expect(section.getByRole("row", { name: "2026-12-02 1 Overdue" })).toBeInTheDocument();
+    expect(section.queryByRole("row", { name: /2026-12-01/ })).toBeNull();
   });
 
   it("renders audio masking quality metrics without dummy values", async () => {

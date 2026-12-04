@@ -1572,3 +1572,91 @@ def test_tagger_and_productivity_reconcile_started_submitted_and_pending_tasks(
     assert people[tagger.id]["efficiency_segments_per_active_hour"] == 40
     assert taggers[reviewer.id]["reviewed_tasks"] == 1
     assert people[reviewer.id]["completed_tasks_today"] == 0
+
+
+def test_delivery_metrics_group_history_backlog_and_deadlines(client, auth_headers, db_session, seed_users, monkeypatch):
+    from app.services import delivery_metrics_service
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 3, 20, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(delivery_metrics_service, "datetime", Clock)
+    monkeypatch.setattr(delivery_metrics_service, "_report_timezone", lambda: metrics_service.ZoneInfo("Asia/Kolkata"))
+    now = Clock.now(timezone.utc)
+    today = date(2026, 12, 4)
+    yesterday = today - timedelta(days=1)
+    tomorrow = today + timedelta(days=1)
+    admin, tagger, reviewer = (seed_users[key] for key in ("admin", "annotator", "reviewer"))
+    batch = _create_metrics_upload_job(db_session, admin)
+    other_batch = _create_metrics_upload_job(db_session, admin)
+    other_org = Organization(name="Isolated organization", slug="delivery-isolated")
+    db_session.add(other_org)
+    db_session.flush()
+    isolated_batch = _create_metrics_upload_job(db_session, admin, organization_id=other_org.id)
+
+    def create_task(name, *, status=TaskStatusEnum.COMPLETED, assignee=tagger, job=batch, due=None):
+        task = _create_metrics_task(
+            db_session, upload_job=job, external_id=name, final_transcript="", variants=[], status=status,
+        )
+        task.assignee_id = assignee.id
+        task.due_date = due
+        return task
+
+    def submit(task, actor=tagger, *, when=now, old=TaskStatusEnum.IN_PROGRESS, new=TaskStatusEnum.COMPLETED):
+        db_session.add(TaskStatusHistory(
+            task_id=task.id, changed_by_id=actor.id, old_status=old, new_status=new, changed_at=when,
+        ))
+
+    def assigned(task, ago, new=tagger, old=None):
+        db_session.add(TaskAuditLog(
+            task_id=task.id, actor_user_id=admin.id, action="UPDATE_ASSIGNEE",
+            changed_fields={"assignee_id": True}, created_at=now - timedelta(days=ago),
+            previous_values={"assignee_id": old.id if old else None}, new_values={"assignee_id": new.id},
+        ))
+
+    on_time = create_task("ON-TIME", assignee=reviewer, due=today)
+    submit(on_time)
+    submit(on_time, old=TaskStatusEnum.COMPLETED, new=TaskStatusEnum.NEEDS_REVIEW)
+    submit(create_task("LATE", due=yesterday))
+    submit(create_task("UNDATED"))
+    retried = create_task("RETRIED")
+    submit(retried, when=now - timedelta(days=3))
+    submit(retried)
+    submit(create_task("OTHER-BATCH", assignee=reviewer, job=other_batch, due=tomorrow), reviewer)
+    submit(create_task("ADMIN-WRITE"), admin)
+    submit(create_task("ISOLATED", job=isolated_batch))
+
+    pending = create_task("REASSIGNED", status=TaskStatusEnum.IN_PROGRESS, due=yesterday)
+    assigned(pending, 40)
+    assigned(pending, 12, new=reviewer, old=tagger)
+    assigned(pending, 8, old=reviewer)
+    assigned(pending, 1, old=tagger)
+    assigned(create_task("OLD", status=TaskStatusEnum.NOT_STARTED, due=today), 30)
+    assigned(create_task("NEW", status=TaskStatusEnum.REJECTED, due=tomorrow), 2)
+    create_task("UNKNOWN", status=TaskStatusEnum.IN_PROGRESS)
+    db_session.commit()
+
+    url = "/api/v1/metrics/admin/delivery"
+    response = client.get(url, params={"date_from": yesterday, "date_to": today}, headers=auth_headers["admin"])
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["as_of"] == today.isoformat()
+    assert {item["id"] for item in report["batches"]} == {batch.id, other_batch.id}
+    groups = {(item["user_id"], item["batch_id"]): item for item in report["groups"]}
+    group = groups[(tagger.id, batch.id)]
+    assert group["daily"] == [{
+        "date": today.isoformat(), "submitted": 3, "on_time": 1, "late": 1, "without_deadline": 1,
+    }]
+    assert group["backlog"] == {
+        "total": 4, "oldest_days": 30, "days_0_to_6": 1, "days_7_to_29": 1, "days_30_plus": 1,
+        "age_unknown": 1, "overdue": 1, "due_today": 1, "without_deadline": 1,
+    }
+    assert group["deadlines"] == [{"date": day.isoformat(), "pending": 1} for day in (yesterday, today, tomorrow)]
+    assert groups[(reviewer.id, batch.id)]["daily"] == []
+    assert groups[(reviewer.id, other_batch.id)]["daily"][0]["on_time"] == 1
+    assert all(user_id != admin.id for user_id, _ in groups)
+    assert client.get(url, headers=auth_headers["annotator"]).status_code == 403
+    for start, end in [(tomorrow, today), (today, tomorrow), (today - timedelta(days=90), today)]:
+        assert client.get(url, params={"date_from": start, "date_to": end}, headers=auth_headers["admin"]).status_code == 422
