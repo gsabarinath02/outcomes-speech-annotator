@@ -599,6 +599,7 @@ export default function TaskWorkspacePage() {
   const [statusDirty, setStatusDirty] = useState(false);
   const [piiDirty, setPiiDirty] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>("idle");
+  const [savingCheckpoints, setSavingCheckpoints] = useState<VerificationSectionKey[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [sectionErrors, setSectionErrors] = useState<Record<string, string>>({});
   const [verifiedSections, setVerifiedSections] =
@@ -624,7 +625,15 @@ export default function TaskWorkspacePage() {
     mode: "none",
     savedAt: null
   });
-  const savingRef = useRef(false);
+  const saveScope = `${activeOrganizationId ?? ""}:${taskId}`;
+  const saveScopeRef = useRef(saveScope);
+  saveScopeRef.current = saveScope;
+  const saveInFlightRef = useRef<{ scope: string; result: Promise<boolean> } | null>(null);
+  const completingScopeRef = useRef<string | null>(null);
+  const savedTaskRef = useRef<TaskDetail | null>(null);
+  const editSnapshot = { finalTranscript, notes, status, metadata, customMetadata, piiAnnotations };
+  const editSnapshotRef = useRef(editSnapshot);
+  editSnapshotRef.current = editSnapshot;
   const versionRef = useRef(1);
   const transcriptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [transcriptSelection, setTranscriptSelection] = useState<{
@@ -909,6 +918,7 @@ export default function TaskWorkspacePage() {
     async function loadTask() {
       setLoading(true);
       setTask(null);
+      savedTaskRef.current = null;
       setAudioUrl(null);
       setAudioGroup(null);
       setFullAudioUrl(null);
@@ -916,6 +926,7 @@ export default function TaskWorkspacePage() {
       setFullReviewOpen(false);
       setFullReviewLoading(false);
       setFullReviewLoadError(null);
+      setSavingCheckpoints([]);
       try {
         const [fetchedTask, signedAudio, labelsResponse] = await Promise.all([
           fetchTask(token, resolvedTaskId, signal),
@@ -994,7 +1005,7 @@ export default function TaskWorkspacePage() {
       void saveAll();
     }, 1500);
     return () => window.clearTimeout(timeout);
-  }, [hasUnsavedChanges, finalTranscript, piiAnnotations, metadata, customMetadata, notes, status, taskId]);
+  }, [hasUnsavedChanges, finalTranscript, piiAnnotations, metadata, customMetadata, notes, status, taskId, version]);
 
   useEffect(() => {
     if (!fullReviewOpen || !fullReviewDirty || !accessToken || !task?.id || !audioGroup) return;
@@ -1243,8 +1254,12 @@ export default function TaskWorkspacePage() {
     return () => window.removeEventListener("keydown", handleKeydown);
   });
 
-  function applyTaskState(nextTask: TaskDetail, options: { preserveVerification?: boolean } = {}) {
+  function applyTaskState(
+    nextTask: TaskDetail,
+    options: { preserveVerification?: boolean; submittedEdits?: typeof editSnapshot } = {},
+  ) {
     setTask(nextTask);
+    savedTaskRef.current = nextTask;
     setVersion(nextTask.version);
     versionRef.current = nextTask.version;
     const nextCoreMetadata: CoreMetadataState = {
@@ -1268,22 +1283,29 @@ export default function TaskWorkspacePage() {
         : detectPIIAnnotations(nextTranscript)
       : [];
 
-    setFinalTranscript(nextTranscript);
-    setNotes(nextTask.notes ?? "");
-    setStatus(nextTask.status);
-    setMetadata(nextCoreMetadata);
-    setCustomMetadata(nextCustomMetadata);
-    setPiiAnnotations(nextPIIAnnotations);
-    setTranscriptSelection(null);
-    setAlignmentWords(nextTask.alignment_words ?? []);
-    setAlignmentMessage(nextTask.alignment_words?.length ? null : "Align the transcript to enable word playback.");
-    setMaskedAudioUrl(null);
-    setMaskedIntervals(nextTask.masked_audio_intervals ?? []);
-    setAcceptedMaskIntervals(nextTask.masked_audio_reference_intervals ?? []);
-    setAlignmentMaskIntervals(nextTask.masked_audio_alignment_intervals ?? []);
-    setMaskedAudioMode(nextTask.masked_audio_mode ?? null);
-    setMaskIntervalsDirty(false);
-    setActiveWordIndex(null);
+    const currentEdits = editSnapshotRef.current;
+    const submitted = options.submittedEdits;
+    const transcriptUnchanged = !submitted || submitted.finalTranscript === currentEdits.finalTranscript;
+    if (transcriptUnchanged) {
+      setFinalTranscript(nextTranscript);
+      setTranscriptSelection(null);
+      setAlignmentWords(nextTask.alignment_words ?? []);
+      setAlignmentMessage(nextTask.alignment_words?.length ? null : "Align the transcript to enable word playback.");
+      setMaskedAudioUrl(null);
+      setMaskedIntervals(nextTask.masked_audio_intervals ?? []);
+      setAcceptedMaskIntervals(nextTask.masked_audio_reference_intervals ?? []);
+      setAlignmentMaskIntervals(nextTask.masked_audio_alignment_intervals ?? []);
+      setMaskedAudioMode(nextTask.masked_audio_mode ?? null);
+      setMaskIntervalsDirty(false);
+      setActiveWordIndex(null);
+    }
+    if (!submitted || submitted.notes === currentEdits.notes) setNotes(nextTask.notes ?? "");
+    if (!submitted || submitted.status === currentEdits.status) setStatus(nextTask.status);
+    if (!submitted || submitted.metadata === currentEdits.metadata) setMetadata(nextCoreMetadata);
+    if (!submitted || submitted.customMetadata === currentEdits.customMetadata) setCustomMetadata(nextCustomMetadata);
+    if (transcriptUnchanged && (!submitted || submitted.piiAnnotations === currentEdits.piiAnnotations)) {
+      setPiiAnnotations(nextPIIAnnotations);
+    }
 
     setOriginalTranscript(nextTranscript);
     setOriginalNotes(nextTask.notes ?? "");
@@ -1292,12 +1314,14 @@ export default function TaskWorkspacePage() {
     setOriginalCustomMetadata(nextCustomMetadata);
     setOriginalPIIAnnotations(nextPIIAnnotations);
 
-    setTranscriptDirty(false);
-    setMetadataDirty(false);
-    setNotesDirty(false);
-    setStatusDirty(false);
-    setPiiDirty(false);
-    setSaveState("saved");
+    if (!submitted) {
+      setTranscriptDirty(false);
+      setMetadataDirty(false);
+      setNotesDirty(false);
+      setStatusDirty(false);
+      setPiiDirty(false);
+      setSaveState("saved");
+    }
     setSectionErrors({});
     if (!options.preserveVerification) {
       setVerifiedSections(deriveSectionSaveState(nextTask.status, nextPIIAnnotations, nextTask.masked_audio_intervals ?? []));
@@ -1496,8 +1520,18 @@ export default function TaskWorkspacePage() {
     return false;
   }
 
-  async function saveAll(versionOverride?: number): Promise<boolean> {
-    if (!accessToken || !taskId || savingRef.current) return false;
+  function saveAll(versionOverride?: number): Promise<boolean> {
+    if (saveScope !== saveScopeRef.current) return Promise.resolve(false);
+    if (saveInFlightRef.current?.scope === saveScope) return saveInFlightRef.current.result;
+    const result = persistEdits(versionOverride).finally(() => {
+      if (saveInFlightRef.current?.result === result) saveInFlightRef.current = null;
+    });
+    saveInFlightRef.current = { scope: saveScope, result };
+    return result;
+  }
+
+  async function persistEdits(versionOverride?: number): Promise<boolean> {
+    if (!accessToken || !taskId) return false;
     const token: string = accessToken;
     const resolvedTaskId: string = taskId;
     const validationErrors = collectTextValidationErrors();
@@ -1506,13 +1540,12 @@ export default function TaskWorkspacePage() {
     }
     if (!hasUnsavedChanges && !versionOverride) return true;
 
-    savingRef.current = true;
     setSaveState("saving");
     setError(null);
     setSectionErrors({});
 
     const sanitizedPIIAnnotations = sanitizePIIAnnotations(finalTranscript, piiAnnotations);
-    let currentVersion = versionOverride ?? version;
+    const currentVersion = versionOverride ?? versionRef.current;
     const dirtySections: string[] = [];
     try {
       const payload: Parameters<typeof patchTaskCombined>[2] = { version: currentVersion };
@@ -1557,16 +1590,20 @@ export default function TaskWorkspacePage() {
       }
 
       const response = await patchTaskCombined(token, resolvedTaskId, payload);
-      currentVersion = response.task.version;
-      setVersion(currentVersion);
-      applyTaskState(response.task, { preserveVerification: true });
-      setSaveState("saved");
+      if (saveScope !== saveScopeRef.current) return false;
+      const latest = editSnapshotRef.current;
+      const hasNewerEdits = (Object.keys(editSnapshot) as Array<keyof typeof editSnapshot>)
+        .some((field) => editSnapshot[field] !== latest[field]);
+      applyTaskState(response.task, { preserveVerification: true, submittedEdits: hasNewerEdits ? editSnapshot : undefined });
+      setSaveState(hasNewerEdits ? "unsaved" : "saved");
       clearRetryTimer();
       retryAttemptRef.current = 0;
+      if (hasNewerEdits) return false;
       clearLocalDraft();
       setDraftState({ mode: "none", savedAt: null });
       return true;
     } catch (err) {
+      if (saveScope !== saveScopeRef.current) return false;
       if (err instanceof APIError && err.status === 409) {
         const detail = (err.payload as { detail?: { server_task?: TaskDetail; conflicting_fields?: string[] } })
           ?.detail;
@@ -1606,8 +1643,6 @@ export default function TaskWorkspacePage() {
         }
       }
       return false;
-    } finally {
-      savingRef.current = false;
     }
   }
   saveAllRef.current = saveAll;
@@ -2112,6 +2147,7 @@ export default function TaskWorkspacePage() {
   }
 
   async function handleSaveSection(section: VerificationSectionKey) {
+    if (savingCheckpoints.includes(section)) return;
     if (!enabledVerificationSections.includes(section)) {
       setVerifiedSections((prev) => ({ ...prev, [section]: true }));
       return;
@@ -2121,59 +2157,71 @@ export default function TaskWorkspacePage() {
       return;
     }
 
-    const saved = await saveAll();
-    if (!saved) return;
-    setVerifiedSections((prev) => ({ ...prev, [section]: true }));
-    setError(null);
+    setSavingCheckpoints((pending) => [...pending, section]);
+    try {
+      const saved = await saveAll();
+      if (!saved || saveScope !== saveScopeRef.current) return;
+      setVerifiedSections((prev) => ({ ...prev, [section]: true }));
+      setError(null);
 
-    if (section === "pii" && audioMaskingEnabled && piiAnnotations.length > 0) {
-      setAutoMaskingBusy(true);
-      setAlignmentMessage("Aligning and masking...");
-      setVerifiedSections((prev) => ({ ...prev, masking: false }));
-      try {
-        const aligned = await handleGenerateAlignment(false, { skipSave: true });
-        if (!aligned) return;
-        await handleMaskPIIAudio(false, { skipSave: true });
-      } finally {
-        setAutoMaskingBusy(false);
+      if (section === "pii" && audioMaskingEnabled && piiAnnotations.length > 0) {
+        setAutoMaskingBusy(true);
+        setAlignmentMessage("Aligning and masking...");
+        setVerifiedSections((prev) => ({ ...prev, masking: false }));
+        try {
+          const aligned = await handleGenerateAlignment(false, { skipSave: true });
+          if (!aligned) return;
+          await handleMaskPIIAudio(false, { skipSave: true });
+        } finally {
+          setAutoMaskingBusy(false);
+        }
+      }
+    } finally {
+      if (saveScope === saveScopeRef.current) {
+        setSavingCheckpoints((pending) => pending.filter((key) => key !== section));
       }
     }
   }
 
   async function handleSaveAndNext() {
-    if (!accessToken || !taskId || !allSectionsVerified) return false;
+    if (!accessToken || !taskId || !allSectionsVerified || completingScopeRef.current === saveScope) return false;
+    completingScopeRef.current = saveScope;
+    try {
+      const saved = await saveAll();
+      if (!saved || saveScope !== saveScopeRef.current) return false;
 
-    const saved = await saveAll();
-    if (!saved) return false;
-
-    let nextTask = task;
-    const targetStatuses = automaticStatusPath(status);
-    if (targetStatuses.length > 0) {
-      setSaveState("saving");
-      setError(null);
-      try {
+      let nextTask = savedTaskRef.current;
+      if (!nextTask || nextTask.id !== taskId) return false;
+      const targetStatuses = automaticStatusPath(nextTask.status);
+      if (targetStatuses.length > 0) {
+        setSaveState("saving");
+        setError(null);
         for (const targetStatus of targetStatuses) {
           const response = await patchTaskCombined(accessToken, taskId, {
             version: versionRef.current,
             status: targetStatus,
             comment: "All required sections verified",
           });
+          if (saveScope !== saveScopeRef.current) return false;
           nextTask = response.task;
           applyTaskState(response.task, { preserveVerification: true });
         }
         setSaveState("saved");
-      } catch (err) {
-        const message = err instanceof APIError ? err.message : "Failed to complete task";
-        setSaveState("error");
-        setError(message);
-        setSectionErrors({ status: message });
-        return false;
       }
-    }
 
-    const nextTaskId = nextTask?.next_task_id;
-    router.push(nextTaskId ? `/tasks/${nextTaskId}` : "/tasks");
-    return true;
+      const nextTaskId = nextTask.next_task_id;
+      router.push(nextTaskId ? `/tasks/${nextTaskId}` : "/tasks");
+      return true;
+    } catch (err) {
+      if (saveScope !== saveScopeRef.current) return false;
+      const message = err instanceof APIError ? err.message : "Failed to complete task";
+      setSaveState("error");
+      setError(message);
+      setSectionErrors({ status: message });
+      return false;
+    } finally {
+      if (completingScopeRef.current === saveScope) completingScopeRef.current = null;
+    }
   }
 
   async function handleReviewDecision(targetStatus: Extract<TaskStatus, "Approved" | "Rejected">) {
@@ -2394,10 +2442,13 @@ export default function TaskWorkspacePage() {
                 const label = verificationSectionLabels[key];
                 const verified = verifiedSections[key];
                 const runningAutomation = key === "pii" && autoMaskingBusy;
-                const disabled = autoMaskingBusy || (key === "masking" && maskingApprovalBlocked);
+                const savingCheckpoint = savingCheckpoints.includes(key);
+                const disabled = savingCheckpoint || autoMaskingBusy || (key === "masking" && maskingApprovalBlocked);
                 const titleLabel = key === "transcript" ? "Compare Transcripts" : label;
                 const buttonLabel = runningAutomation
                   ? "Aligning and masking..."
+                  : savingCheckpoint
+                    ? `Saving ${label}…`
                   : verified
                     ? `${label} Saved`
                     : `Save ${label}`;
@@ -2412,7 +2463,7 @@ export default function TaskWorkspacePage() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold">{titleLabel}</span>
-                      <span>{runningAutomation ? "Saving" : verified ? "Saved" : "Pending"}</span>
+                      <span>{runningAutomation || savingCheckpoint ? "Saving" : verified ? "Saved" : "Pending"}</span>
                     </div>
                     <button
                       type="button"

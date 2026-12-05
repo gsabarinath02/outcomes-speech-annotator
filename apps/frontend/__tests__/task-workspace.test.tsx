@@ -287,6 +287,51 @@ describe("TaskWorkspacePage", () => {
     await waitFor(() => expect(patchTaskCombined).toHaveBeenCalled(), { timeout: 3500 });
   });
 
+  it("honors one Save Transcript click when blur has already started autosave", async () => {
+    const transcript = "Corrected transcript";
+    const response = createDeferred({
+      task: { ...mockTask, status: "In Progress", version: 3, final_transcript: transcript },
+    });
+    patchTaskCombined.mockReturnValueOnce(response.promise);
+    render(<TaskWorkspacePage />);
+    await screen.findByText("Task OUT-001");
+
+    const editor = screen.getByLabelText("Final Transcript");
+    fireEvent.change(editor, { target: { value: transcript } });
+    fireEvent.blur(editor);
+    await waitFor(() => expect(patchTaskCombined).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Save Transcript" }));
+    expect(screen.getByRole("button", { name: "Saving Transcript…" })).toBeDisabled();
+
+    await act(async () => response.resolve(response.promiseValue));
+    expect(await screen.findByRole("button", { name: "Transcript Saved" })).toBeVisible();
+    expect(patchTaskCombined).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps newer transcript edits when an older save finishes", async () => {
+    const firstSave = createDeferred({
+      task: { ...mockTask, status: "In Progress", version: 3, final_transcript: "First edit" },
+    });
+    patchTaskCombined.mockReturnValueOnce(firstSave.promise).mockResolvedValueOnce({
+      task: { ...mockTask, status: "In Progress", version: 4, final_transcript: "Newer edit" },
+    });
+    render(<TaskWorkspacePage />);
+    await screen.findByText("Task OUT-001");
+
+    const editor = screen.getByLabelText("Final Transcript");
+    fireEvent.change(editor, { target: { value: "First edit" } });
+    fireEvent.blur(editor);
+    expect(patchTaskCombined).toHaveBeenCalledTimes(1);
+    fireEvent.change(editor, { target: { value: "Newer edit" } });
+
+    await act(async () => firstSave.resolve(firstSave.promiseValue));
+    expect(editor).toHaveValue("Newer edit");
+    await waitFor(() => expect(patchTaskCombined).toHaveBeenLastCalledWith("test-token", "task-1", {
+      version: 3, final_transcript: "Newer edit",
+    }), { timeout: 3500 });
+    expect(editor).toHaveValue("Newer edit");
+  });
+
   it("opens a segment immediately and loads the full recording only on request", async () => {
     fetchTask.mockResolvedValueOnce({ ...mockTask, can_review_recording: true, status: "In Progress" });
     const recording = createDeferred(mockAudioGroup);
