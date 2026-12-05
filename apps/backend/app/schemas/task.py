@@ -111,6 +111,7 @@ class TaskDetailResponse(BaseModel):
     external_id: str
     workflow_type: TaskWorkflowTypeEnum = TaskWorkflowTypeEnum.TRANSCRIPT_CORRECTION
     file_location: str
+    can_review_recording: bool = False
     comparison_audio_location: str | None = None
     questionnaire_id: str | None = None
     questionnaire_snapshot: dict[str, Any] = Field(default_factory=dict)

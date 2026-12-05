@@ -1784,6 +1784,10 @@ class TaskService:
             external_id=task.external_id,
             workflow_type=task.workflow_type,
             file_location=self._display_file_location(task.file_location, viewer),
+            can_review_recording=(
+                task.workflow_type == TaskWorkflowTypeEnum.TRANSCRIPT_CORRECTION
+                and audio_group_info(task.file_location) is not None
+            ),
             comparison_audio_location=self._display_file_location(task.comparison_audio_location, viewer)
             if task.comparison_audio_location
             else None,

@@ -257,6 +257,10 @@ def test_audio_group_combines_wav_chunks_for_full_recording_playback(
 ):
     task_id, _ = _create_chunk_group(db_session, seed_users, tmp_path)
 
+    detail_response = client.get(f"/api/v1/tasks/{task_id}", headers=auth_headers["annotator"])
+    assert detail_response.status_code == 200
+    assert detail_response.json()["can_review_recording"] is True
+
     group_response = client.get(f"/api/v1/tasks/{task_id}/audio-group", headers=auth_headers["annotator"])
 
     assert group_response.status_code == 200

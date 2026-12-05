@@ -565,6 +565,9 @@ export default function TaskWorkspacePage() {
   const [fullReviewSaveState, setFullReviewSaveState] = useState<SaveState>("idle");
   const [fullReviewSaveError, setFullReviewSaveError] = useState<string | null>(null);
   const [fullReviewOpen, setFullReviewOpen] = useState(false);
+  const [fullReviewLoading, setFullReviewLoading] = useState(false);
+  const [fullReviewLoadError, setFullReviewLoadError] = useState<string | null>(null);
+  const fullReviewRequest = useRef<AbortController | null>(null);
   const [version, setVersion] = useState(1);
   const [finalTranscript, setFinalTranscript] = useState("");
   const [notes, setNotes] = useState("");
@@ -900,18 +903,26 @@ export default function TaskWorkspacePage() {
     if (!accessToken || !taskId) return;
     const token: string = accessToken;
     const resolvedTaskId: string = taskId;
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
 
     async function loadTask() {
       setLoading(true);
+      setTask(null);
+      setAudioUrl(null);
+      setAudioGroup(null);
+      setFullAudioUrl(null);
+      applyFullReviewState(null);
+      setFullReviewOpen(false);
+      setFullReviewLoading(false);
+      setFullReviewLoadError(null);
       try {
-        const [fetchedTask, signedAudio, fetchedAudioGroup] = await Promise.all([
-          fetchTask(token, resolvedTaskId),
-          fetchAudioURL(token, resolvedTaskId),
-          fetchTaskAudioGroup(token, resolvedTaskId).catch(() => null),
+        const [fetchedTask, signedAudio, labelsResponse] = await Promise.all([
+          fetchTask(token, resolvedTaskId, signal),
+          fetchAudioURL(token, resolvedTaskId, signal),
+          piiEnabled ? fetchPIILabels(token, signal).catch(() => ({ items: [] })) : { items: [] },
         ]);
-        const labelsResponse = piiEnabled ? await fetchPIILabels(token).catch(() => ({ items: [] })) : { items: [] };
-        if (cancelled) return;
+        if (signal.aborted) return;
         let activeTask = fetchedTask;
         let startError: string | null = null;
         if (fetchedTask.status === "Not Started" && (user?.role === "ANNOTATOR" || user?.role === "REVIEWER")) {
@@ -921,10 +932,9 @@ export default function TaskWorkspacePage() {
           } catch (err) {
             startError = err instanceof APIError ? err.message : "Failed to start task";
           }
-          if (cancelled) return;
+          if (signal.aborted) return;
         }
         applyTaskState(activeTask);
-        applyAudioGroupState(fetchedAudioGroup);
         setPiiLabelOptions(piiEnabled ? toPIILabelOptions(labelsResponse.items) : []);
         retryAttemptRef.current = 0;
         clearRetryTimer();
@@ -957,16 +967,18 @@ export default function TaskWorkspacePage() {
         setAudioUrl(`${backendBase}${signedAudio.url}`);
         setError(startError);
       } catch (err) {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setError(err instanceof APIError ? err.message : "Failed to load task");
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     }
 
     loadTask();
     return () => {
-      cancelled = true;
+      controller.abort();
+      fullReviewRequest.current?.abort();
+      fullReviewRequest.current = null;
     };
   }, [accessToken, taskId, backendBase, draftStorageKey, piiEnabled, user?.role, activeOrganizationId]);
 
@@ -1292,13 +1304,6 @@ export default function TaskWorkspacePage() {
     }
   }
 
-  function applyAudioGroupState(nextGroup: TaskAudioGroup | null) {
-    setAudioGroup(nextGroup);
-    setFullAudioUrl(nextGroup?.full_audio_url ? `${backendBase}${nextGroup.full_audio_url}` : null);
-    applyFullReviewState(nextGroup);
-    setFullReviewOpen(false);
-  }
-
   function applyFullReviewState(nextGroup: TaskAudioGroup | null) {
     const nextTranscript = nextGroup?.full_transcript_text ?? "";
     setFullReviewTranscript(nextTranscript);
@@ -1317,20 +1322,26 @@ export default function TaskWorkspacePage() {
       return;
     }
 
-    if (accessToken && task?.id) {
-      try {
-        const refreshedGroup = await fetchTaskAudioGroup(accessToken, task.id);
-        setAudioGroup(refreshedGroup);
-        setFullAudioUrl(refreshedGroup.full_audio_url ? `${backendBase}${refreshedGroup.full_audio_url}` : null);
-        if (!fullReviewDirty) {
-          applyFullReviewState(refreshedGroup);
-        }
-      } catch {
-        // Keep the existing group details if the refresh fails; the player will show the current availability state.
+    if (!accessToken || !task || fullReviewRequest.current) return;
+    const controller = new AbortController();
+    fullReviewRequest.current = controller;
+    setFullReviewLoading(true);
+    setFullReviewLoadError(null);
+    try {
+      const refreshedGroup = await fetchTaskAudioGroup(accessToken, task.id, controller.signal);
+      if (controller.signal.aborted) return;
+      setAudioGroup(refreshedGroup);
+      setFullAudioUrl(refreshedGroup.full_audio_url ? `${backendBase}${refreshedGroup.full_audio_url}` : null);
+      if (!fullReviewDirty) applyFullReviewState(refreshedGroup);
+      setFullReviewOpen(refreshedGroup.chunk_count > 1);
+    } catch {
+      if (!controller.signal.aborted) setFullReviewLoadError("Could not load the full recording. Try again.");
+    } finally {
+      if (fullReviewRequest.current === controller) {
+        fullReviewRequest.current = null;
+        setFullReviewLoading(false);
       }
     }
-
-    setFullReviewOpen(true);
   }
 
   async function saveFullReviewTranscript(): Promise<boolean> {
@@ -2247,6 +2258,9 @@ export default function TaskWorkspacePage() {
     );
   }
 
+  const canReviewRecording = task.can_review_recording ?? /\.(?:wav|opus)(?:[?#].*)?$/i.test(task.file_location);
+  const hasMultipleRecordingSegments = Boolean(audioGroup && audioGroup.chunk_count > 1);
+
   return (
     <section className="animate-fade-in space-y-4">
       <div
@@ -2588,15 +2602,15 @@ export default function TaskWorkspacePage() {
                 {alignmentMessage}
               </p>
             ) : null}
-            {audioGroup && audioGroup.chunk_count > 1 ? (
+            {canReviewRecording ? (
               <div className="mt-3 rounded-xl border border-[#d9d2ef] bg-[#fbf8ff] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
 	                  <div>
 	                    <div className="flex flex-wrap items-center gap-2">
 	                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[#4f4674]">Full Recording Review</p>
-	                      <span className="rounded-full border border-[#d9d2ef] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#4f4674]">
+	                      {hasMultipleRecordingSegments ? <span className="rounded-full border border-[#d9d2ef] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#4f4674]">
 	                        {fullReviewSourceLabel}
-	                      </span>
+	                      </span> : null}
 	                      {fullReviewSaveState === "saving" ? (
 	                        <span className="rounded-full border border-[#bfdbfe] bg-[#eff6ff] px-2 py-0.5 text-[11px] font-semibold text-[#1d4ed8]">
 	                          Saving
@@ -2609,28 +2623,31 @@ export default function TaskWorkspacePage() {
 	                        <span className="rounded-full border border-[#fed7aa] bg-[#fff7ed] px-2 py-0.5 text-[11px] font-semibold text-[#9a3412]">
 	                          Unsaved
 	                        </span>
-	                      ) : (
+	                      ) : hasMultipleRecordingSegments ? (
 	                        <span className="rounded-full border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 text-[11px] font-semibold text-[#166534]">
 	                          Saved
 	                        </span>
-	                      )}
+	                      ) : null}
 	                    </div>
-	                    <p className="mt-0.5 text-xs text-[#6b6682]">
+	                    {audioGroup && audioGroup.chunk_count > 1 ? <p className="mt-0.5 text-xs text-[#6b6682]">
 	                      {audioGroup.group_label ?? "Recording"} | chunk {audioGroup.current_position}/{audioGroup.chunk_count}
 	                      {audioGroup.missing_transcript_count > 0
                         ? ` | ${audioGroup.missing_transcript_count} segment transcript${audioGroup.missing_transcript_count === 1 ? "" : "s"} missing`
                         : " | all segment transcripts present"}
-                    </p>
+	                    </p> : null}
+	                    {audioGroup?.chunk_count === 1 ? <p className="mt-0.5 text-xs text-[#6b6682]">{audioGroup.message}</p> : null}
+	                    {fullReviewLoadError ? <p role="alert" className="mt-0.5 text-xs text-[#a13a3a]">{fullReviewLoadError}</p> : null}
                   </div>
-                  <button
+                  {audioGroup?.chunk_count !== 1 ? <button
                     type="button"
                     onClick={() => void handleFullReviewToggle()}
+                    disabled={fullReviewLoading}
                     className="oa-btn-secondary px-3 py-1.5 text-xs font-semibold"
                   >
-                    {fullReviewOpen ? "Hide full audio" : "Review full audio"}
-                  </button>
+                    {fullReviewLoading ? "Loading full recording…" : fullReviewOpen ? "Hide full audio" : "Review full audio"}
+                  </button> : null}
                 </div>
-                {fullReviewOpen ? (
+                {fullReviewOpen && audioGroup ? (
                   <div className="mt-3 space-y-3">
                     {fullAudioUrl ? (
                       <audio

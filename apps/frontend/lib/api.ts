@@ -397,8 +397,8 @@ export async function fetchTasks(
   }
 }
 
-export async function fetchTask(token: string, taskId: string): Promise<TaskDetail> {
-  return request<TaskDetail>(`/tasks/${taskId}`, { method: "GET" }, token);
+export async function fetchTask(token: string, taskId: string, signal?: AbortSignal): Promise<TaskDetail> {
+  return request<TaskDetail>(`/tasks/${taskId}`, { method: "GET", signal }, token);
 }
 
 export async function fetchNextTask(token: string): Promise<{ task_id: string | null }> {
@@ -452,11 +452,12 @@ export async function maskTaskPIIAudio(
 
 export async function fetchAudioURL(
   token: string,
-  taskId: string
+  taskId: string,
+  signal?: AbortSignal
 ): Promise<{ url: string; expires_in_seconds: number }> {
   return request<{ url: string; expires_in_seconds: number }>(
     `/tasks/${taskId}/audio-url`,
-    { method: "GET" },
+    { method: "GET", signal },
     token
   );
 }
@@ -473,8 +474,8 @@ export async function fetchComparisonAudioURL(
   );
 }
 
-export async function fetchTaskAudioGroup(token: string, taskId: string): Promise<TaskAudioGroup> {
-  return request<TaskAudioGroup>(`/tasks/${taskId}/audio-group`, { method: "GET" }, token);
+export async function fetchTaskAudioGroup(token: string, taskId: string, signal?: AbortSignal): Promise<TaskAudioGroup> {
+  return request<TaskAudioGroup>(`/tasks/${taskId}/audio-group`, { method: "GET", signal }, token);
 }
 
 export async function saveTaskAudioGroupFullTranscript(
@@ -851,8 +852,8 @@ export async function saveOrganizationQuestionnaire(
   );
 }
 
-export async function fetchPIILabels(token: string): Promise<{ items: PIILabel[] }> {
-  return request<{ items: PIILabel[] }>("/pii-labels", { method: "GET" }, token);
+export async function fetchPIILabels(token: string, signal?: AbortSignal): Promise<{ items: PIILabel[] }> {
+  return request<{ items: PIILabel[] }>("/pii-labels", { method: "GET", signal }, token);
 }
 
 export async function fetchAdminPIILabels(token: string): Promise<{ items: PIILabel[] }> {

@@ -209,6 +209,7 @@ export interface TaskDetail {
   external_id: string;
   workflow_type: TaskWorkflowType;
   file_location: string;
+  can_review_recording?: boolean;
   comparison_audio_location: string | null;
   questionnaire_id: string | null;
   questionnaire_snapshot: Record<string, unknown>;

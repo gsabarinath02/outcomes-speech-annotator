@@ -287,6 +287,29 @@ describe("TaskWorkspacePage", () => {
     await waitFor(() => expect(patchTaskCombined).toHaveBeenCalled(), { timeout: 3500 });
   });
 
+  it("opens a segment immediately and loads the full recording only on request", async () => {
+    fetchTask.mockResolvedValueOnce({ ...mockTask, can_review_recording: true, status: "In Progress" });
+    const recording = createDeferred(mockAudioGroup);
+    fetchTaskAudioGroup.mockRejectedValueOnce(new Error("temporarily unavailable"));
+    fetchTaskAudioGroup.mockReturnValueOnce(recording.promise);
+    render(<TaskWorkspacePage />);
+
+    await screen.findByText("Task OUT-001");
+    expect(screen.getByLabelText("Final Transcript")).toBeEnabled();
+    expect(fetchTaskAudioGroup).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Review full audio" }));
+    expect(await screen.findByText("Could not load the full recording. Try again.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Review full audio" }));
+    expect(screen.getByRole("button", { name: "Loading full recording…" })).toBeDisabled();
+    expect(screen.getByLabelText("Final Transcript")).toBeEnabled();
+    expect(fetchTaskAudioGroup).toHaveBeenCalledTimes(2);
+
+    await act(async () => recording.resolve(recording.promiseValue));
+    expect(await screen.findByRole("button", { name: "Hide full audio" })).toBeVisible();
+    expect(screen.getByText(/chunk 1\/2/)).toBeVisible();
+  });
+
   it("automatically starts not-started tasks when the annotator opens the workspace", async () => {
     render(<TaskWorkspacePage />);
 
