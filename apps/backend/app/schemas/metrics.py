@@ -322,3 +322,26 @@ class DeliveryMetricsResponse(BaseModel):
     timezone: str
     batches: list[DeliveryBatch]
     groups: list[DeliveryGroup]
+
+
+class PersonalTaskProgress(BaseModel):
+    submitted_today: int
+    pending: int
+    pending_without_deadline: int
+    goal: int | None
+    goal_submitted_today: int
+    next_due_date: date | None
+
+
+class TaskBatchProgress(BaseModel):
+    id: str
+    name: str
+    submitted: int
+    total: int
+    personal: PersonalTaskProgress | None
+
+
+class TaskProgressResponse(BaseModel):
+    date: date
+    timezone: str
+    batches: list[TaskBatchProgress]

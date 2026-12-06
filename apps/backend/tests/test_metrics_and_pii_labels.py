@@ -1660,3 +1660,86 @@ def test_delivery_metrics_group_history_backlog_and_deadlines(client, auth_heade
     assert client.get(url, headers=auth_headers["annotator"]).status_code == 403
     for start, end in [(tomorrow, today), (today, tomorrow), (today - timedelta(days=90), today)]:
         assert client.get(url, params={"date_from": start, "date_to": end}, headers=auth_headers["admin"]).status_code == 422
+
+
+def test_task_progress_keeps_goals_private_and_shares_only_visible_batch_totals(
+    client, auth_headers, db_session, seed_users, monkeypatch,
+):
+    from app.services import task_progress_service
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 5, 20, 30, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(task_progress_service, "datetime", Clock)
+    monkeypatch.setattr(task_progress_service, "_report_timezone", lambda: metrics_service.ZoneInfo("Asia/Kolkata"))
+    admin, worker, reviewer = (seed_users[key] for key in ("admin", "annotator", "reviewer"))
+    batch = _create_metrics_upload_job(db_session, admin)
+    other_batch = _create_metrics_upload_job(db_session, admin)
+    undated_batch = _create_metrics_upload_job(db_session, admin)
+    other_org = Organization(name="Different progress org", slug="different-progress-org")
+    db_session.add(other_org)
+    db_session.flush()
+    isolated_batch = _create_metrics_upload_job(db_session, admin, organization_id=other_org.id)
+
+    def make(identifier, job=batch, assignee=worker, status=TaskStatusEnum.NOT_STARTED, due=date(2026, 12, 10)):
+        task = _create_metrics_task(
+            db_session, upload_job=job, external_id=identifier, final_transcript="", variants=[], status=status,
+        )
+        task.assignee_id = assignee.id
+        task.due_date = due
+        return task
+
+    def submit(task, when):
+        db_session.add(TaskStatusHistory(
+            task_id=task.id, changed_by_id=worker.id, old_status=TaskStatusEnum.IN_PROGRESS,
+            new_status=TaskStatusEnum.NEEDS_REVIEW, changed_at=when,
+        ))
+
+    for index in range(4):
+        make(f"FUTURE-{index}")
+    for index in range(3):
+        make(f"EARLY-{index}", due=date(2026, 12, 7), status=TaskStatusEnum.REJECTED)
+    make("UNDATED", due=None)
+    make("UNDATED-BATCH", job=undated_batch, due=None)
+    make("PEER-APPROVED", assignee=reviewer, status=TaskStatusEnum.APPROVED)
+    make("PEER-ONLY", job=other_batch, assignee=reviewer)
+    make("ISOLATED", job=isolated_batch)
+    submitted = make("SUBMITTED", status=TaskStatusEnum.NEEDS_REVIEW)
+    retry = make("RETRIED", status=TaskStatusEnum.COMPLETED)
+    submit(submitted, Clock.now(timezone.utc))
+    submit(submitted, Clock.now(timezone.utc) + timedelta(minutes=1))
+    submit(retry, Clock.now(timezone.utc) - timedelta(days=1))
+    submit(retry, Clock.now(timezone.utc))
+    db_session.commit()
+
+    url = "/api/v1/metrics/task-progress"
+    response = client.get(url, headers=auth_headers["annotator"])
+    assert response.status_code == 200
+    report = response.json()
+    assert report["date"] == "2026-12-06"
+    assert [row["id"] for row in report["batches"]] == [batch.id, undated_batch.id]
+    group = report["batches"][0]
+    assert (group["submitted"], group["total"]) == (3, 11)
+    assert group["personal"] == {
+        "submitted_today": 1, "pending": 8, "pending_without_deadline": 1,
+        "goal": 2, "goal_submitted_today": 1, "next_due_date": "2026-12-07",
+    }
+    assert report["batches"][1]["personal"]["goal"] is None
+    assert "user_id" not in group and "user_id" not in group["personal"]
+
+    reviewer_response = client.get(url, headers=auth_headers["reviewer"])
+    assert reviewer_response.status_code == 200
+    reviewer_batches = {row["id"]: row for row in reviewer_response.json()["batches"]}
+    assert set(reviewer_batches) == {batch.id, other_batch.id}
+    assert (reviewer_batches[batch.id]["submitted"], reviewer_batches[batch.id]["total"]) == (3, 11)
+    assert reviewer_batches[batch.id]["personal"]["submitted_today"] == 0
+    assert reviewer_batches[batch.id]["personal"]["pending"] == 0
+
+    admin_response = client.get(url, headers=auth_headers["admin"])
+    assert admin_response.status_code == 200
+    assert len(admin_response.json()["batches"]) == 3
+    assert all(row["personal"] is None for row in admin_response.json()["batches"])
+    assert client.get(url, headers=auth_headers["candidate"]).status_code == 403
+    assert client.get(url, headers={**auth_headers["annotator"], "X-Organization-ID": other_org.id}).status_code == 403

@@ -2,6 +2,7 @@ import type {
   AdminUser,
   AdminMetricsResponse,
   DeliveryMetricsResponse,
+  TaskProgressResponse,
   ActivityHeartbeatRequest,
   ActivityHeartbeatResponse,
   AudioMaskInterval,
@@ -943,6 +944,14 @@ export function fetchDeliveryMetrics(
     { method: "GET", headers: organizationId ? { "X-Organization-ID": organizationId } : undefined, signal },
     token
   );
+}
+
+export function fetchTaskProgress(token: string, organizationId: string | null | undefined, signal: AbortSignal) {
+  return request<TaskProgressResponse>("/metrics/task-progress", {
+    method: "GET",
+    headers: organizationId ? { "X-Organization-ID": organizationId } : undefined,
+    signal,
+  }, token);
 }
 
 export async function fetchPeopleActivity(

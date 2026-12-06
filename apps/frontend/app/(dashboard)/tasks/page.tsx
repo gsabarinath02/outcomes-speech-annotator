@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState, useTransition } from "react";
 
 import { useAuth } from "@/components/auth-provider";
 import { StatusBadge } from "@/components/status-badge";
+import { TaskProgressPanel } from "@/components/task-progress-panel";
 import {
   APIError,
   bulkAssignTasks,
@@ -971,6 +972,10 @@ export default function TasksPage() {
             </button>
           </div>
         </div>
+
+        {accessToken && user && user.role !== "CANDIDATE" && (
+          <TaskProgressPanel key={`${user.id}:${activeOrganizationId ?? "default"}`} token={accessToken} organizationId={activeOrganizationId} />
+        )}
 
         <div className={`mt-4 grid grid-cols-1 gap-3 ${isAdmin ? "md:grid-cols-4" : "md:grid-cols-3"}`}>
           <label className="flex flex-col gap-1.5">

@@ -16,10 +16,12 @@ from app.schemas.metrics import (
     AdminMetricsResponse,
     DeliveryMetricsResponse,
     PeopleActivityResponse,
+    TaskProgressResponse,
 )
 from app.services.delivery_metrics_service import get_delivery_metrics
 from app.services.errors import ServiceError
 from app.services.metrics_service import MetricsService
+from app.services.task_progress_service import get_task_progress
 
 router = APIRouter(prefix="/metrics", tags=["metrics"])
 
@@ -82,6 +84,15 @@ def get_admin_delivery(
     organization: Organization = Depends(get_current_organization),
 ):
     return get_delivery_metrics(db, organization.id, date_from, date_to)
+
+
+@router.get("/task-progress", response_model=TaskProgressResponse)
+def get_my_task_progress(
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(require_roles(RoleEnum.ANNOTATOR, RoleEnum.REVIEWER, RoleEnum.ADMIN)),
+    organization: Organization = Depends(get_current_organization),
+):
+    return get_task_progress(db, organization.id, current_user)
 
 
 @router.get("/people-activity", response_model=PeopleActivityResponse)

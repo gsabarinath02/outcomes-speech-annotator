@@ -17,6 +17,7 @@ const {
   downloadTaskExport,
   fetchNextTask,
   fetchTasks,
+  fetchTaskProgress,
   fetchUsers,
   patchTaskAssignee,
   patchTaskDueDate,
@@ -41,6 +42,7 @@ const {
   downloadTaskExport: vi.fn(),
   fetchNextTask: vi.fn(),
   fetchTasks: vi.fn(),
+  fetchTaskProgress: vi.fn(),
   fetchUsers: vi.fn(),
   patchTaskAssignee: vi.fn(),
   patchTaskDueDate: vi.fn(),
@@ -130,6 +132,7 @@ vi.mock("@/lib/api", () => ({
   downloadTaskExport: (...args: unknown[]) => downloadTaskExport(...args),
   fetchNextTask: (...args: unknown[]) => fetchNextTask(...args),
   fetchTasks: (...args: unknown[]) => fetchTasks(...args),
+  fetchTaskProgress: (...args: unknown[]) => fetchTaskProgress(...args),
   fetchUsers: (...args: unknown[]) => fetchUsers(...args),
   patchTaskAssignee: (...args: unknown[]) => patchTaskAssignee(...args),
   patchTaskDueDate: (...args: unknown[]) => patchTaskDueDate(...args),
@@ -137,6 +140,7 @@ vi.mock("@/lib/api", () => ({
 
 describe("TasksPage queue workflows", () => {
   beforeEach(() => {
+    fetchTaskProgress.mockResolvedValue({ date: "2026-12-06", timezone: "Asia/Kolkata", batches: [] });
     authState.activeOrganizationId = "org-1";
     authState.user = {
       id: "admin-1",
@@ -244,6 +248,32 @@ describe("TasksPage queue workflows", () => {
     vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:task-export");
     vi.spyOn(window.URL, "revokeObjectURL").mockImplementation(() => undefined);
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+  });
+
+  it("shows the viewer's goal and shared totals for the selected batch", async () => {
+    authState.user.role = "ANNOTATOR";
+    fetchTaskProgress.mockResolvedValueOnce({
+      date: "2026-12-06", timezone: "Asia/Kolkata",
+      batches: [
+        {
+          id: "batch-one", name: "Dated batch", total: 20, submitted: 10,
+          personal: { goal: 5, goal_submitted_today: 2, pending: 8, submitted_today: 2, pending_without_deadline: 0, next_due_date: "2026-12-10" },
+        },
+        {
+          id: "batch-two", name: "Undated batch", total: 4, submitted: 1,
+          personal: { goal: null, goal_submitted_today: 0, pending: 3, submitted_today: 0, pending_without_deadline: 3, next_due_date: null },
+        },
+      ],
+    });
+    render(<TasksPage />);
+    expect(await screen.findByText("2 of 5 toward today’s goal")).toBeVisible();
+    expect(screen.getByText("10 of 20 submitted · 50%")).toBeVisible();
+    expect(screen.getByRole("progressbar", { name: "Your daily goal" })).toHaveAttribute("value", "2");
+    expect(screen.getByRole("progressbar", { name: "Team progress" })).toHaveAttribute("value", "10");
+    fireEvent.change(screen.getByLabelText("Batch"), { target: { value: "batch-two" } });
+    expect(screen.getByText("A recorded deadline is needed to calculate a goal.")).toBeVisible();
+    expect(screen.getByText("1 of 4 submitted · 25%")).toBeVisible();
+    expect(fetchTaskProgress).toHaveBeenCalledTimes(1);
   });
 
   afterEach(() => {

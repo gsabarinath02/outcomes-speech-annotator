@@ -1086,3 +1086,26 @@ export interface DeliveryMetricsResponse {
     deadlines: { date: string; pending: number }[];
   }[];
 }
+
+export interface PersonalTaskProgress {
+  submitted_today: number;
+  pending: number;
+  pending_without_deadline: number;
+  goal: number | null;
+  goal_submitted_today: number;
+  next_due_date: string | null;
+}
+
+export interface TaskBatchProgress {
+  id: string;
+  name: string;
+  submitted: number;
+  total: number;
+  personal: PersonalTaskProgress | null;
+}
+
+export interface TaskProgressResponse {
+  date: string;
+  timezone: string;
+  batches: TaskBatchProgress[];
+}
