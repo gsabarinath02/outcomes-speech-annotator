@@ -336,8 +336,8 @@ class PersonalTaskProgress(BaseModel):
 class TaskBatchProgress(BaseModel):
     id: str
     name: str
-    submitted: int
-    total: int
+    submitted: int | None
+    total: int | None
     personal: PersonalTaskProgress | None
 
 

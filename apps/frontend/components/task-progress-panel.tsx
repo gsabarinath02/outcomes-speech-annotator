@@ -12,9 +12,11 @@ const dateLabel = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", time
 export function TaskProgressPanel({
   token,
   organizationId,
+  showTeamProgress,
 }: {
   token: string;
   organizationId?: string | null;
+  showTeamProgress: boolean;
 }) {
   const [report, setReport] = useState<TaskProgressResponse | null>(null);
   const [selectedBatchId, setSelectedBatchId] = useState("");
@@ -57,6 +59,9 @@ export function TaskProgressPanel({
   const batch = report?.batches.find((item) => item.id === selectedBatchId) ?? report?.batches[0];
   if (!batch && report && !failed) return null;
   const personal = batch?.personal;
+  const team = showTeamProgress && batch && batch.submitted !== null && batch.total !== null
+    ? { submitted: batch.submitted, total: batch.total }
+    : null;
 
   return (
     <section className="oa-card mt-4 min-w-0 space-y-3 px-4 py-3" aria-labelledby="task-progress-title">
@@ -83,7 +88,7 @@ export function TaskProgressPanel({
       )}
 
       {batch && report && (
-        <div className={personal ? "grid min-w-0 gap-3 md:grid-cols-2" : ""}>
+        <div className={personal && team ? "grid min-w-0 gap-3 md:grid-cols-2" : ""}>
           {personal && (
             <div className="rounded-lg border border-[#e5dbf2] bg-[#fbf8ff] px-3 py-2">
               <h4 className="text-sm font-semibold">Your daily goal <span className="text-xs font-normal text-[#625d7f]">· Private</span></h4>
@@ -122,18 +127,18 @@ export function TaskProgressPanel({
             </div>
           )}
 
-          <div className="rounded-lg border border-[#dbe8e2] bg-[#f6fbf8] px-3 py-2">
+          {team && <div className="rounded-lg border border-[#dbe8e2] bg-[#f6fbf8] px-3 py-2">
             <h4 className="text-sm font-semibold">Team progress</h4>
             <p className="my-1 text-sm font-medium">
-              {count.format(batch.submitted)} of {count.format(batch.total)} submitted · {percentage.format(batch.submitted / batch.total)}
+              {count.format(team.submitted)} of {count.format(team.total)} submitted · {percentage.format(team.submitted / team.total)}
             </p>
             <progress
               aria-label="Team progress"
               className="block h-2 w-full accent-[#267759]"
-              value={batch.submitted}
-              max={batch.total}
+              value={team.submitted}
+              max={team.total}
             />
-          </div>
+          </div>}
         </div>
       )}
     </section>

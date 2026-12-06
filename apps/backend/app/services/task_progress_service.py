@@ -3,7 +3,7 @@ from collections import defaultdict
 from datetime import date, datetime, timezone
 from math import ceil
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, null, select
 from sqlalchemy.orm import Session
 
 from app.models.enums import RoleEnum, TaskStatusEnum
@@ -33,22 +33,26 @@ def get_task_progress(db: Session, organization_id: str, viewer: User) -> TaskPr
         .where(task.organization_id == organization_id, task.assignee_id == viewer.id)
         .cte("own_progress_tasks")
     )
-    team_query = (
-        select(
-            task.upload_job_id.label("id"),
-            UploadFile.original_filename.label("name"),
-            func.count().label("total"),
-            func.count().filter(task.status.in_(TEAM_SUBMITTED_STATUSES)).label("submitted"),
-        )
-        .join(UploadJob, UploadJob.id == task.upload_job_id)
+    batch_query = (
+        select(UploadJob.id, UploadFile.original_filename.label("name"))
         .join(UploadFile, UploadFile.id == UploadJob.upload_file_id)
-        .where(task.organization_id == organization_id, UploadJob.organization_id == organization_id)
-        .group_by(task.upload_job_id, UploadFile.original_filename, UploadJob.created_at)
-        .order_by(UploadJob.created_at.desc(), task.upload_job_id)
+        .where(UploadJob.organization_id == organization_id)
+        .order_by(UploadJob.created_at.desc(), UploadJob.id)
     )
     if viewer.role != RoleEnum.ADMIN:
-        team_query = team_query.where(task.upload_job_id.in_(select(own.c.upload_job_id)))
-    teams = db.execute(team_query).all()
+        batch_query = batch_query.where(UploadJob.id.in_(select(own.c.upload_job_id)))
+    if viewer.role == RoleEnum.ANNOTATOR:
+        batch_query = batch_query.add_columns(null().label("total"), null().label("submitted"))
+    else:
+        batch_query = (
+            batch_query.add_columns(
+                func.count().label("total"),
+                func.count().filter(task.status.in_(TEAM_SUBMITTED_STATUSES)).label("submitted"),
+            )
+            .join(task, and_(task.upload_job_id == UploadJob.id, task.organization_id == organization_id))
+            .group_by(UploadJob.id, UploadFile.original_filename, UploadJob.created_at)
+        )
+    batch_rows = db.execute(batch_query).all()
 
     # Select the first qualifying submission before applying today's lower
     # bound, so a reopen or resubmission does not earn a second completion.
@@ -83,8 +87,8 @@ def get_task_progress(db: Session, organization_id: str, viewer: User) -> TaskPr
         personal_rows[row.upload_job_id].append(row)
 
     batches = []
-    for team in teams:
-        own_rows = personal_rows.get(team.id)
+    for batch in batch_rows:
+        own_rows = personal_rows.get(batch.id)
         personal = None
         if own_rows:
             cumulative_work = 0
@@ -109,13 +113,13 @@ def get_task_progress(db: Session, organization_id: str, viewer: User) -> TaskPr
                 next_due_date=next_due_date,
             )
         batches.append(TaskBatchProgress(
-            id=team.id, name=team.name, submitted=team.submitted, total=team.total, personal=personal,
+            id=batch.id, name=batch.name, submitted=batch.submitted, total=batch.total, personal=personal,
         ))
 
     # Default to work the viewer can act on, ordered by the nearest deadline.
     batches.sort(key=lambda batch: (
         not (batch.personal and batch.personal.pending),
         batch.personal.next_due_date if batch.personal and batch.personal.next_due_date else date.max,
-        batch.submitted == batch.total,
+        batch.total is not None and batch.submitted == batch.total,
     ))
     return TaskProgressResponse(date=today, timezone=report_timezone.key, batches=batches)

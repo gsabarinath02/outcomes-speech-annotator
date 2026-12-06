@@ -1662,7 +1662,7 @@ def test_delivery_metrics_group_history_backlog_and_deadlines(client, auth_heade
         assert client.get(url, params={"date_from": start, "date_to": end}, headers=auth_headers["admin"]).status_code == 422
 
 
-def test_task_progress_keeps_goals_private_and_shares_only_visible_batch_totals(
+def test_task_progress_keeps_annotator_goals_private_and_limits_team_totals(
     client, auth_headers, db_session, seed_users, monkeypatch,
 ):
     from app.services import task_progress_service
@@ -1721,7 +1721,8 @@ def test_task_progress_keeps_goals_private_and_shares_only_visible_batch_totals(
     assert report["date"] == "2026-12-06"
     assert [row["id"] for row in report["batches"]] == [batch.id, undated_batch.id]
     group = report["batches"][0]
-    assert (group["submitted"], group["total"]) == (3, 11)
+    assert (group["submitted"], group["total"]) == (None, None)
+    assert all(row["submitted"] is None and row["total"] is None for row in report["batches"])
     assert group["personal"] == {
         "submitted_today": 1, "pending": 8, "pending_without_deadline": 1,
         "goal": 2, "goal_submitted_today": 1, "next_due_date": "2026-12-07",

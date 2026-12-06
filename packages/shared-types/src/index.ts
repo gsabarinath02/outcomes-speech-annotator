@@ -1099,8 +1099,8 @@ export interface PersonalTaskProgress {
 export interface TaskBatchProgress {
   id: string;
   name: string;
-  submitted: number;
-  total: number;
+  submitted: number | null;
+  total: number | null;
   personal: PersonalTaskProgress | null;
 }
 

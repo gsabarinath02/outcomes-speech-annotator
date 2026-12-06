@@ -250,7 +250,7 @@ describe("TasksPage queue workflows", () => {
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
   });
 
-  it("shows the viewer's goal and shared totals for the selected batch", async () => {
+  it("shows the annotator's own goal and hides shared totals for the selected batch", async () => {
     authState.user.role = "ANNOTATOR";
     fetchTaskProgress.mockResolvedValueOnce({
       date: "2026-12-06", timezone: "Asia/Kolkata",
@@ -267,13 +267,22 @@ describe("TasksPage queue workflows", () => {
     });
     render(<TasksPage />);
     expect(await screen.findByText("2 of 5 toward today’s goal")).toBeVisible();
-    expect(screen.getByText("10 of 20 submitted · 50%")).toBeVisible();
     expect(screen.getByRole("progressbar", { name: "Your daily goal" })).toHaveAttribute("value", "2");
-    expect(screen.getByRole("progressbar", { name: "Team progress" })).toHaveAttribute("value", "10");
+    expect(screen.queryByRole("progressbar", { name: "Team progress" })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Batch"), { target: { value: "batch-two" } });
     expect(screen.getByText("A recorded deadline is needed to calculate a goal.")).toBeVisible();
-    expect(screen.getByText("1 of 4 submitted · 25%")).toBeVisible();
+    expect(screen.queryByRole("progressbar", { name: "Team progress" })).not.toBeInTheDocument();
     expect(fetchTaskProgress).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the shared batch totals to an admin", async () => {
+    fetchTaskProgress.mockResolvedValueOnce({
+      date: "2026-12-06", timezone: "Asia/Kolkata",
+      batches: [{ id: "batch-one", name: "Dated batch", total: 20, submitted: 10, personal: null }],
+    });
+    render(<TasksPage />);
+    expect(await screen.findByRole("progressbar", { name: "Team progress" })).toHaveAttribute("value", "10");
+    expect(screen.queryByRole("progressbar", { name: "Your daily goal" })).not.toBeInTheDocument();
   });
 
   afterEach(() => {

@@ -974,7 +974,12 @@ export default function TasksPage() {
         </div>
 
         {accessToken && user && user.role !== "CANDIDATE" && (
-          <TaskProgressPanel key={`${user.id}:${activeOrganizationId ?? "default"}`} token={accessToken} organizationId={activeOrganizationId} />
+          <TaskProgressPanel
+            key={`${user.id}:${activeOrganizationId ?? "default"}`}
+            token={accessToken}
+            organizationId={activeOrganizationId}
+            showTeamProgress={user.role !== "ANNOTATOR"}
+          />
         )}
 
         <div className={`mt-4 grid grid-cols-1 gap-3 ${isAdmin ? "md:grid-cols-4" : "md:grid-cols-3"}`}>
