@@ -257,21 +257,33 @@ describe("TasksPage queue workflows", () => {
       batches: [
         {
           id: "batch-one", name: "Dated batch", total: 20, submitted: 10,
-          personal: { goal: 5, goal_submitted_today: 2, pending: 8, submitted_today: 2, pending_without_deadline: 0, next_due_date: "2026-12-10" },
+          personal: { goal: 5, goal_submitted_today: 2, pending: 8, submitted_today: 2, pending_without_deadline: 0, next_due_date: "2026-12-10", deadline_pace: 2, days_to_next_due: 5, reviewed_tasks: 9, first_pass_approved: 9 },
         },
         {
           id: "batch-two", name: "Undated batch", total: 4, submitted: 1,
           personal: { goal: null, goal_submitted_today: 0, pending: 3, submitted_today: 0, pending_without_deadline: 3, next_due_date: null },
         },
+        {
+          id: "batch-three", name: "Goal reached batch", total: 40, submitted: 25,
+          personal: { goal: 20, goal_submitted_today: 25, pending: 15, submitted_today: 25, pending_without_deadline: 0, next_due_date: "2026-12-10", deadline_pace: 3, days_to_next_due: 5, reviewed_tasks: 10, first_pass_approved: 8 },
+        },
       ],
     });
     render(<TasksPage />);
     expect(await screen.findByText("2 of 5 toward today’s goal")).toBeVisible();
+    expect(screen.getByText("3 to goal")).toBeVisible();
+    expect(screen.getByText("8 remaining · 2/day")).toBeVisible();
+    expect(screen.queryByText("First-pass approval")).not.toBeInTheDocument();
     expect(screen.getByRole("progressbar", { name: "Your daily goal" })).toHaveAttribute("value", "2");
     expect(screen.queryByRole("progressbar", { name: "Team progress" })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Batch"), { target: { value: "batch-two" } });
     expect(screen.getByText("A recorded deadline is needed to calculate a goal.")).toBeVisible();
     expect(screen.queryByRole("progressbar", { name: "Team progress" })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Batch"), { target: { value: "batch-three" } });
+    expect(screen.getByText("Goal reached · 5 extra submitted")).toBeVisible();
+    expect(screen.getByRole("progressbar", { name: "Work block progress" })).toHaveAttribute("value", "25");
+    expect(screen.getByText("Block complete")).toBeVisible();
+    expect(screen.getByText(/80% · 8 of 10 reviewed/)).toBeVisible();
     expect(fetchTaskProgress).toHaveBeenCalledTimes(1);
   });
 

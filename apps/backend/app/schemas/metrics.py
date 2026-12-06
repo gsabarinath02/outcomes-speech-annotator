@@ -331,6 +331,10 @@ class PersonalTaskProgress(BaseModel):
     goal: int | None
     goal_submitted_today: int
     next_due_date: date | None
+    days_to_next_due: int | None = None
+    deadline_pace: int | None = None
+    reviewed_tasks: int = 0
+    first_pass_approved: int = 0
 
 
 class TaskBatchProgress(BaseModel):

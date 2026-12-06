@@ -1781,6 +1781,7 @@ class TaskService:
         )
         return TaskDetailResponse(
             id=task.id,
+            upload_job_id=task.upload_job_id,
             external_id=task.external_id,
             workflow_type=task.workflow_type,
             file_location=self._display_file_location(task.file_location, viewer),

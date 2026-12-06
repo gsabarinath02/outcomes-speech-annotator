@@ -977,6 +977,7 @@ export default function TasksPage() {
           <TaskProgressPanel
             key={`${user.id}:${activeOrganizationId ?? "default"}`}
             token={accessToken}
+            viewerId={user.id}
             organizationId={activeOrganizationId}
             showTeamProgress={user.role !== "ANNOTATOR"}
           />

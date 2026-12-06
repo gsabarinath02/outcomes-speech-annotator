@@ -1726,6 +1726,7 @@ def test_task_progress_keeps_annotator_goals_private_and_limits_team_totals(
     assert group["personal"] == {
         "submitted_today": 1, "pending": 8, "pending_without_deadline": 1,
         "goal": 2, "goal_submitted_today": 1, "next_due_date": "2026-12-07",
+        "days_to_next_due": 2, "deadline_pace": 2, "reviewed_tasks": 0, "first_pass_approved": 0,
     }
     assert report["batches"][1]["personal"]["goal"] is None
     assert "user_id" not in group and "user_id" not in group["personal"]
@@ -1744,3 +1745,49 @@ def test_task_progress_keeps_annotator_goals_private_and_limits_team_totals(
     assert all(row["personal"] is None for row in admin_response.json()["batches"])
     assert client.get(url, headers=auth_headers["candidate"]).status_code == 403
     assert client.get(url, headers={**auth_headers["annotator"], "X-Organization-ID": other_org.id}).status_code == 403
+    scoped = client.get(url, params={"batch_id": batch.id}, headers=auth_headers["annotator"])
+    assert scoped.json()["batches"] == [group]
+    for hidden in (other_batch.id, isolated_batch.id):
+        assert client.get(url, params={"batch_id": hidden}, headers=auth_headers["annotator"]).json()["batches"] == []
+
+
+def test_task_progress_counts_first_review_decisions_from_recorded_submissions(
+    client, auth_headers, db_session, seed_users,
+):
+    admin, worker, reviewer = (seed_users[key] for key in ("admin", "annotator", "reviewer"))
+    batch = _create_metrics_upload_job(db_session, admin)
+    start = datetime.now(timezone.utc) - timedelta(days=3)
+
+    def make(identifier):
+        task = _create_metrics_task(db_session, upload_job=batch, external_id=identifier, final_transcript="", variants=[])
+        task.assignee_id = worker.id
+        return task
+
+    def change(task, actor, old, new, minute):
+        db_session.add(TaskStatusHistory(
+            task_id=task.id, changed_by_id=actor.id, old_status=old, new_status=new,
+            changed_at=start + timedelta(minutes=minute),
+        ))
+
+    status = TaskStatusEnum
+    accepted = make("APPROVED-FIRST")
+    change(accepted, worker, status.IN_PROGRESS, status.NEEDS_REVIEW, 1)
+    change(accepted, reviewer, status.NEEDS_REVIEW, status.REVIEWED, 2)
+    change(accepted, reviewer, status.REVIEWED, status.APPROVED, 3)
+    changed = make("RETURNED-FIRST")
+    change(changed, worker, status.IN_PROGRESS, status.COMPLETED, 1)
+    change(changed, reviewer, status.COMPLETED, status.REJECTED, 2)
+    change(changed, worker, status.IN_PROGRESS, status.COMPLETED, 3)
+    change(changed, admin, status.COMPLETED, status.APPROVED, 4)
+    inherited = make("NO-PERSONAL-SUBMISSION")
+    change(inherited, admin, status.COMPLETED, status.APPROVED, 4)
+    replaced = make("REPLACED-SUBMISSION")
+    change(replaced, worker, status.IN_PROGRESS, status.COMPLETED, 1)
+    change(replaced, admin, status.IN_PROGRESS, status.COMPLETED, 2)
+    change(replaced, reviewer, status.COMPLETED, status.APPROVED, 3)
+    db_session.commit()
+
+    response = client.get("/api/v1/metrics/task-progress", params={"batch_id": batch.id}, headers=auth_headers["annotator"])
+    assert response.status_code == 200, response.text
+    personal = response.json()["batches"][0]["personal"]
+    assert (personal["first_pass_approved"], personal["reviewed_tasks"]) == (1, 2)

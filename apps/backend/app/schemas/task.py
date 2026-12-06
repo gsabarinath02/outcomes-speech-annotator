@@ -108,6 +108,7 @@ class TaskDetailResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
+    upload_job_id: str | None = None
     external_id: str
     workflow_type: TaskWorkflowTypeEnum = TaskWorkflowTypeEnum.TRANSCRIPT_CORRECTION
     file_location: str

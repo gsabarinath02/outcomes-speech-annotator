@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import TaskWorkspacePage from "@/app/(dashboard)/tasks/[taskId]/page";
 import { ANNOTATOR_GUIDED_TOUR_STORAGE_KEY } from "@/components/annotator-guided-tour";
+import { readTaskSubmission } from "@/lib/task-submission-receipt";
 
 const draftKey = "outcomes-ai:speech-annotator:draft:annotator-1:task-1";
 
@@ -22,6 +23,7 @@ const {
   authState,
   searchParamsState,
   fetchTask,
+  fetchTaskProgress,
   patchQuestionnaireAnswers,
 	  fetchAudioURL,
 	  fetchTaskAudioGroup,
@@ -49,6 +51,7 @@ const {
       current: "",
     },
 	    fetchTask: vi.fn(),
+    fetchTaskProgress: vi.fn(),
 	    fetchAudioURL: vi.fn(),
 	    fetchTaskAudioGroup: vi.fn(),
 	    fetchPIILabels: vi.fn(),
@@ -176,6 +179,7 @@ vi.mock("@/components/auth-provider", () => ({
 }));
 
 vi.mock("@/lib/api", () => ({
+  fetchTaskProgress: (...args: unknown[]) => fetchTaskProgress(...args),
   fetchComparisonAudioURL: vi.fn().mockResolvedValue({ url: "/api/v1/media/audio/comparison-token", expires_in_seconds: 300 }),
   patchQuestionnaireAnswers: (...args: unknown[]) => patchQuestionnaireAnswers(...args),
   APIError: class APIError extends Error {
@@ -213,6 +217,7 @@ describe("TaskWorkspacePage", () => {
     localStorage.setItem(ANNOTATOR_GUIDED_TOUR_STORAGE_KEY, "complete");
     vi.useRealTimers();
 	    fetchTask.mockReset().mockResolvedValue(mockTask);
+    fetchTaskProgress.mockResolvedValue({ date: "2026-12-06", timezone: "Asia/Kolkata", batches: [] });
 	    fetchAudioURL.mockResolvedValue({ url: "/api/v1/media/audio/token", expires_in_seconds: 300 });
 	    fetchTaskAudioGroup.mockResolvedValue(mockAudioGroup);
 	    fetchPIILabels.mockResolvedValue({ items: [] });
@@ -271,6 +276,7 @@ describe("TaskWorkspacePage", () => {
     cleanup();
     localStorage.removeItem(draftKey);
     localStorage.removeItem(ANNOTATOR_GUIDED_TOUR_STORAGE_KEY);
+    sessionStorage.removeItem("outcomes-task-submission-receipt");
     vi.useRealTimers();
     vi.clearAllMocks();
   });
@@ -306,6 +312,36 @@ describe("TaskWorkspacePage", () => {
     await act(async () => response.resolve(response.promiseValue));
     expect(await screen.findByRole("button", { name: "Transcript Saved" })).toBeVisible();
     expect(patchTaskCombined).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads progress for the editor's batch and confirms only a saved submission", async () => {
+    const activeTask = { ...mockTask, upload_job_id: "batch-one", status: "In Progress", next_task_id: "task-2" };
+    fetchTask.mockResolvedValueOnce(activeTask);
+    fetchTaskProgress.mockResolvedValueOnce({
+      date: "2026-12-06", timezone: "Asia/Kolkata",
+      batches: [{
+        id: "batch-one", name: "Fixture batch", total: null, submitted: null,
+        personal: { goal: 5, goal_submitted_today: 2, pending: 8, submitted_today: 2, pending_without_deadline: 0, next_due_date: "2026-12-10", deadline_pace: 2, days_to_next_due: 5, reviewed_tasks: 0, first_pass_approved: 0 },
+      }],
+    });
+    const submitted = createDeferred({ task: { ...activeTask, status: "Completed", version: 2 } });
+    patchTaskCombined.mockReturnValueOnce(submitted.promise);
+    render(<TaskWorkspacePage />);
+    expect(await screen.findByRole("region", { name: "Your submission progress" })).toBeVisible();
+    expect(await screen.findByText("2 of 5 toward today’s goal")).toBeVisible();
+    expect(fetchTaskProgress).toHaveBeenCalledWith("test-token", null, expect.any(AbortSignal), "batch-one");
+    expect(screen.queryByRole("progressbar", { name: "Team progress" })).not.toBeInTheDocument();
+    for (const section of ["Transcript", "PII", "Audio Masking", "Metadata"]) {
+      fireEvent.click(screen.getByRole("button", { name: `Save ${section}` }));
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "Save and Next" }));
+    await waitFor(() => expect(patchTaskCombined).toHaveBeenCalledTimes(1));
+    expect(readTaskSubmission("annotator-1")).toBeNull();
+    expect(push).not.toHaveBeenCalled();
+    await act(async () => submitted.resolve(submitted.promiseValue));
+    expect(readTaskSubmission("annotator-1")?.batchId).toBe("batch-one");
+    expect(readTaskSubmission("another-annotator")).toBeNull();
+    expect(push).toHaveBeenCalledWith("/tasks/task-2");
   });
 
   it("keeps newer transcript edits when an older save finishes", async () => {

@@ -204,6 +204,7 @@ export interface PIILabelUpdateRequest {
 
 export interface TaskDetail {
   id: string;
+  upload_job_id?: string | null;
   organization_id?: string;
   organization_name?: string | null;
   external_id: string;
@@ -1094,6 +1095,10 @@ export interface PersonalTaskProgress {
   goal: number | null;
   goal_submitted_today: number;
   next_due_date: string | null;
+  days_to_next_due: number | null;
+  deadline_pace: number | null;
+  reviewed_tasks: number;
+  first_pass_approved: number;
 }
 
 export interface TaskBatchProgress {

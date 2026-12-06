@@ -946,8 +946,11 @@ export function fetchDeliveryMetrics(
   );
 }
 
-export function fetchTaskProgress(token: string, organizationId: string | null | undefined, signal: AbortSignal) {
-  return request<TaskProgressResponse>("/metrics/task-progress", {
+export function fetchTaskProgress(
+  token: string, organizationId: string | null | undefined, signal: AbortSignal, batchId?: string,
+) {
+  const query = batchId ? `?${new URLSearchParams({ batch_id: batchId })}` : "";
+  return request<TaskProgressResponse>(`/metrics/task-progress${query}`, {
     method: "GET",
     headers: organizationId ? { "X-Organization-ID": organizationId } : undefined,
     signal,

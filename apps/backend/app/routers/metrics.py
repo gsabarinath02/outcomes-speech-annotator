@@ -88,11 +88,12 @@ def get_admin_delivery(
 
 @router.get("/task-progress", response_model=TaskProgressResponse)
 def get_my_task_progress(
+    batch_id: str | None = Query(default=None, min_length=1, max_length=36),
     db: Session = Depends(get_db_session),
     current_user: User = Depends(require_roles(RoleEnum.ANNOTATOR, RoleEnum.REVIEWER, RoleEnum.ADMIN)),
     organization: Organization = Depends(get_current_organization),
 ):
-    return get_task_progress(db, organization.id, current_user)
+    return get_task_progress(db, organization.id, current_user, batch_id=batch_id)
 
 
 @router.get("/people-activity", response_model=PeopleActivityResponse)

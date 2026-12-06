@@ -17,6 +17,8 @@ import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useAuth } from "@/components/auth-provider";
+import { TaskProgressPanel } from "@/components/task-progress-panel";
+import { rememberTaskSubmission } from "@/lib/task-submission-receipt";
 import {
   AnnotatorGuidedTour,
   type AnnotatorGuidedTourActionStatus,
@@ -2210,6 +2212,7 @@ export default function TaskWorkspacePage() {
       }
 
       const nextTaskId = nextTask.next_task_id;
+      if (targetStatuses.includes("Completed")) recordSubmission(nextTask);
       router.push(nextTaskId ? `/tasks/${nextTaskId}` : "/tasks");
       return true;
     } catch (err) {
@@ -2221,6 +2224,12 @@ export default function TaskWorkspacePage() {
       return false;
     } finally {
       if (completingScopeRef.current === saveScope) completingScopeRef.current = null;
+    }
+  }
+
+  function recordSubmission(saved: TaskDetail) {
+    if (user?.role === "ANNOTATOR" && saved.status === "Completed" && saved.upload_job_id) {
+      rememberTaskSubmission(saved.upload_job_id, user.id, activeOrganizationId);
     }
   }
 
@@ -2292,6 +2301,17 @@ export default function TaskWorkspacePage() {
     );
   }
 
+  const submissionProgress = accessToken && user?.role === "ANNOTATOR" && task.upload_job_id ? (
+    <TaskProgressPanel
+      key={`${user.id}:${activeOrganizationId ?? "default"}:${task.id}`}
+      token={accessToken}
+      viewerId={user.id}
+      organizationId={activeOrganizationId}
+      batchId={task.upload_job_id}
+      showTeamProgress={false}
+    />
+  ) : null;
+
   if (task.workflow_type === "AUDIO_COMPARISON") {
     return (
       <AudioComparisonWorkspace
@@ -2302,6 +2322,8 @@ export default function TaskWorkspacePage() {
         loadError={error}
         canReview={user?.role === "ADMIN" || user?.role === "REVIEWER"}
         userEmail={user?.email ?? "signed-in user"}
+        submissionProgress={submissionProgress}
+        onSubmitted={recordSubmission}
       />
     );
   }
@@ -2317,6 +2339,7 @@ export default function TaskWorkspacePage() {
       >
         Confidential task | {user?.email ?? "signed-in user"} | {task.external_id}
       </div>
+      {submissionProgress}
       <div
         data-tour-id="task-overview"
         className="relative overflow-hidden rounded-[1.35rem] border border-[#e4e7ee] bg-[linear-gradient(135deg,#ffffff_0%,#f6f8fb_100%)] shadow-[0_22px_48px_-40px_rgba(15,23,42,0.45)]"
@@ -2361,6 +2384,7 @@ export default function TaskWorkspacePage() {
                 <button
                   type="button"
                   onClick={() => void handleSaveAndNext()}
+                  aria-keyshortcuts="Control+Enter Meta+Enter"
                   className="oa-btn-primary px-4 py-1.5 text-sm font-medium"
                 >
                   {task.next_task_id ? "Save and Next" : "Save and Finish"}
@@ -3140,6 +3164,8 @@ function AudioComparisonWorkspace({
   loadError,
   canReview,
   userEmail,
+  submissionProgress,
+  onSubmitted,
 }: {
   accessToken: string | null;
   backendBase: string;
@@ -3148,6 +3174,8 @@ function AudioComparisonWorkspace({
   loadError: string | null;
   canReview: boolean;
   userEmail: string;
+  submissionProgress: React.ReactNode;
+  onSubmitted: (saved: TaskDetail) => void;
 }) {
   const router = useRouter();
   const [currentTask, setCurrentTask] = useState<TaskDetail>(initialTask);
@@ -3316,6 +3344,7 @@ function AudioComparisonWorkspace({
     try {
       const saved = await saveAnswers("Completed", "Audio comparison questionnaire completed");
       if (!saved) return;
+      if (currentTask.status !== "Completed") onSubmitted(saved);
       const nextTaskId = saved.next_task_id;
       router.push(nextTaskId ? `/tasks/${nextTaskId}` : "/tasks");
     } finally {
@@ -3369,6 +3398,7 @@ function AudioComparisonWorkspace({
       >
         Confidential comparison | {userEmail} | {currentTask.external_id}
       </div>
+      {submissionProgress}
 
       <div className="oa-card p-5 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-3">
