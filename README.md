@@ -1,160 +1,81 @@
+<img src="./docs/assets/readme-banner.webp" width="100%" alt="Two mint speech waveforms with an amber alignment marker">
+
 # outcomes.ai Speech Annotator
 
-Production-ready speech annotation platform for importing ASR outputs, reviewing audio, correcting transcripts, managing task status, and exporting curated datasets.
+A review workspace for speech datasets. Import automatic speech recognition (ASR) outputs, compare candidate transcripts against the audio, and export corrected data for downstream use.
 
-## What It Includes
+[Quick start](#quick-start) · [Review workflow](#review-workflow) · [Development](#development) · [Testing](#testing)
 
-- FastAPI backend with PostgreSQL, SQLAlchemy, Alembic migrations, JWT auth, RBAC, audit history, and background jobs.
-- Next.js frontend with an annotation workspace, upload flow, reviewer queue, autosave, conflict handling, waveform playback, and PII tagging.
-- Shared TypeScript API contracts in `packages/shared-types`.
-- Docker Compose stack for PostgreSQL, Redis, backend worker, frontend, and Nginx.
-- Unit, component, contract, and Playwright smoke tests.
+## Quick start
 
-## Repository Layout
-
-```text
-apps/
-  backend/          FastAPI service, migrations, workers, tests
-  frontend/         Next.js application, UI components, Vitest tests
-packages/
-  shared-types/     Shared TypeScript models for frontend API contracts
-infra/
-  docker/           Nginx reverse proxy configuration
-tests/
-  e2e/              Playwright smoke test suite
-```
-
-## Core Workflows
-
-- Upload Excel datasets, preview rows, map columns, validate inputs, and import tasks.
-- Compare multiple ASR transcript variants and highlight model disagreement.
-- Edit final transcript, notes, core metadata, custom metadata, and PII spans.
-- Force-align corrected transcript words to audio, play individual words, and generate masked PII audio for review.
-- Track task lifecycle across assignment, annotation, review, completion, and rejection.
-- Save work automatically with optimistic concurrency conflict resolution.
-- Export the latest corrected dataset as CSV or XLSX.
-- Audit transcript, metadata, notes, and status changes.
-
-## Prerequisites
-
-- Docker and Docker Compose for the full stack.
-- Node.js 22 for frontend and E2E development.
-- Python 3.11 or newer for backend development.
-
-## Quick Start
+Install Docker with Compose, then run the following from the repository root.
 
 ```bash
 cp .env.example .env
 docker compose up --build
 ```
 
-Forced alignment uses Wav2Vec2 through Torch/Torchaudio. The Docker backend and worker images install the CPU alignment dependencies by default. For a smaller local image when audio masking is not needed:
-
-```bash
-INSTALL_ALIGNMENT_DEPS=false docker compose build backend worker
-docker compose up
-```
-
-Open:
-
-- Frontend: <http://localhost:3000>
-- API docs: <http://localhost:8000/docs>
-- Nginx proxy: <http://localhost:8080>
-
-Seed development users:
+Open the [review workspace](http://localhost:3000), [API docs](http://localhost:8000/docs), or [Nginx proxy](http://localhost:8080). In a second terminal, seed local review accounts.
 
 ```bash
 docker compose exec backend python scripts/seed.py
 ```
 
-Default seeded accounts:
+The [seed script](apps/backend/scripts/seed.py) lists the local accounts for the admin, annotator, and reviewer roles. Import a workbook from the review workspace to create annotation tasks.
 
-```text
-admin@outcomes.ai      Admin@123      ADMIN
-annotator@outcomes.ai  Annotator@123  ANNOTATOR
-reviewer@outcomes.ai   Reviewer@123   REVIEWER
-```
+## Review workflow
 
-## Local Development
+| Step | What happens |
+| --- | --- |
+| **Import** | Preview rows in an Excel workbook, map columns, and validate the import. |
+| **Annotate** | Play the waveform, compare ASR variants, and edit the final transcript, notes, metadata, and PII tags. |
+| **Review** | Assign and review tasks, resolve concurrent changes, and approve or reject annotations. Word alignment links transcript tokens to audio and supports masking tagged spans. |
+| **Export** | Download corrected records as CSV or XLSX. Audit history records edits and status changes. |
 
-Backend:
+## Development
+
+The stack uses Next.js, FastAPI, PostgreSQL, Redis/RQ, and shared TypeScript API contracts. See [the backend](apps/backend), [the frontend](apps/frontend), [the shared contracts](packages/shared-types), and [the proxy config](infra/docker).
+
+For development outside the app containers, use Python 3.11 or newer and Node.js 22. Configure PostgreSQL and Redis using [the environment template](.env.example), then start the API and frontend in separate terminals.
 
 ```bash
 cd apps/backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-pip install -r requirements-alignment.txt  # enables Wav2Vec2 forced alignment
 alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-Frontend:
-
 ```bash
 cd apps/frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Root helpers:
+The standard image installs and preloads Wav2Vec2 for word alignment. For local backend development, install [the alignment dependencies](apps/backend/requirements-alignment.txt) in the virtual environment. To build smaller backend and worker images for workflows that skip alignment and masking, set `INSTALL_ALIGNMENT_DEPS=false` when building.
 
-```bash
-make backend-install
-make backend-test
-make frontend-install
-make frontend-test
-make frontend-build
-make e2e-test
-```
+### Environment
 
-## Environment
-
-Copy `.env.example` to `.env` and replace all production secrets before deploying.
-
-| Variable | Purpose |
+| Setting | Purpose |
 | --- | --- |
-| `DATABASE_URL` | Backend SQLAlchemy connection string. |
-| `JWT_SECRET_KEY` | Access-token signing secret. |
-| `JWT_REFRESH_SECRET_KEY` | Refresh-token signing secret. |
-| `AUDIO_SIGNING_SECRET` | Signed media URL secret. |
-| `NEXT_PUBLIC_API_URL` | Browser-facing API base URL. |
-| `REDIS_URL` | Queue and rate-limit Redis connection. |
-| `UPLOAD_DIR` | Backend upload storage location. |
+| `DATABASE_URL` and `REDIS_URL` | PostgreSQL connection and Redis job queue. |
+| `JWT_SECRET_KEY` and `JWT_REFRESH_SECRET_KEY` | Access and refresh token signing. |
+| `AUDIO_SIGNING_SECRET` | Signed audio URLs. |
+| `NEXT_PUBLIC_API_URL` and `CORS_ORIGINS` | Browser API address and allowed origins. |
+| `UPLOAD_DIR` | Storage for uploads and generated exports. |
+| `JOBS_INLINE` | Optional inline processing for development. |
 
-The API rejects default secrets when `ENVIRONMENT` is set to `production` or `prod`.
+Use unique signing secrets when deploying. The API rejects default secrets in production. Manage database schema changes with Alembic.
 
 ## Testing
 
-Backend:
+After installing local dependencies, run `make backend-test`, `make frontend-test`, and `make frontend-build` from the root. With the Docker stack running and test accounts seeded, install the browser and run the smoke suite.
 
 ```bash
-cd apps/backend
-source .venv/bin/activate
-pytest
-```
-
-Frontend:
-
-```bash
-cd apps/frontend
-npm run test
-npm run build
-```
-
-E2E smoke tests:
-
-```bash
-cp .env.example .env
-docker compose up -d --build postgres redis backend frontend
+npm ci
+npx playwright install chromium
 npm run test:e2e
-docker compose down -v
 ```
 
-## Operations Notes
-
-- Migrations are managed with Alembic and should be forward-only.
-- Background imports and exports run through Redis/RQ unless `JOBS_INLINE=true`.
-- Uploaded files and generated exports live under `UPLOAD_DIR` and are intentionally ignored by Git.
-- `scripts/seed.py` creates development users only; task data should come from uploaded annotation files.
-- On Linux Docker hosts, Redis may require `vm.overcommit_memory=1` for reliable background persistence.
+The [CI workflow](.github/workflows/ci.yml) shows the complete automated test sequence.
