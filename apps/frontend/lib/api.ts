@@ -42,6 +42,7 @@ import type {
   OrganizationQuestionnaire,
   OrganizationQuestionnaireUpsertRequest,
   OrganizationSettings,
+  PeopleActivityHourlyResponse,
   PeopleActivityResponse,
   PIIAnnotation,
   PIILabel,
@@ -319,8 +320,8 @@ export async function refreshSession(refreshToken: string): Promise<TokenRespons
   );
 }
 
-export async function fetchCurrentUser(token: string): Promise<User> {
-  return request<User>("/auth/me", { method: "GET" }, token);
+export async function fetchCurrentUser(token: string, options?: { sessionCheck: boolean }): Promise<User> {
+  return request<User>(options?.sessionCheck ? "/auth/me?session_check=true" : "/auth/me", { method: "GET" }, token);
 }
 
 export async function acknowledgeConfidentiality(token: string): Promise<TokenResponse> {
@@ -972,6 +973,23 @@ export async function fetchPeopleActivity(
   );
 }
 
+export function fetchPeopleActivityHourly(
+  token: string,
+  reportDate: string,
+  userIds: string[],
+  signal: AbortSignal
+): Promise<PeopleActivityHourlyResponse> {
+  const query = peopleActivityQuery({ userIds });
+  query.set("report_date", reportDate);
+  return request<PeopleActivityHourlyResponse>(
+    `/metrics/people-activity/hourly?${query}`,
+    { method: "GET", signal },
+    token,
+    true,
+    false
+  );
+}
+
 export async function exportPeopleActivity(
   token: string,
   params: { userIds?: string[] | null; dateFrom?: string | null; dateTo?: string | null } = {}
@@ -1006,13 +1024,35 @@ function peopleActivityQuery(params: {
 
 export async function recordActivityHeartbeat(
   token: string,
-  payload: ActivityHeartbeatRequest
+  payload: ActivityHeartbeatRequest,
+  organizationId: string
 ): Promise<ActivityHeartbeatResponse> {
-  return request<ActivityHeartbeatResponse>(
-    "/metrics/activity",
-    { method: "POST", body: JSON.stringify(payload) },
-    token
-  );
+  const send = async () => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
+    try {
+      return await request<ActivityHeartbeatResponse>(
+        "/metrics/activity",
+        {
+          method: "POST",
+          headers: { "X-Organization-ID": organizationId },
+          body: JSON.stringify(payload),
+          keepalive: true,
+          signal: controller.signal,
+        },
+        token
+      );
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  };
+  try {
+    return await send();
+  } catch (error) {
+    if (error instanceof APIError && error.status < 500) throw error;
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
+    return send();
+  }
 }
 
 export async function fetchSecurityAuditEvents(

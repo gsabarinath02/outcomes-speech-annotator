@@ -776,11 +776,23 @@ export interface PeopleActivityUser {
 
 export interface PeopleActivityResponse {
   generated_at: string;
+  timezone: string;
   date_from: string;
   date_to: string;
   overall: PeopleActivitySummary;
   daily: PeopleActivityDaily[];
   items: PeopleActivityUser[];
+}
+
+export interface PeopleActivityHour extends PeopleActivitySummary {
+  hour: number;
+}
+
+export interface PeopleActivityHourlyResponse {
+  date: string;
+  timezone: string;
+  hourly: PeopleActivityHour[];
+  items: { user_id: string; hourly: PeopleActivityHour[] }[];
 }
 
 export type HiringAssessmentStatus = "DRAFT" | "ACTIVE" | "CLOSED";

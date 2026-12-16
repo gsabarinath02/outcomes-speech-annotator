@@ -7,86 +7,117 @@ import { useAuth } from "@/components/auth-provider";
 import { recordActivityHeartbeat } from "@/lib/api";
 
 const HEARTBEAT_INTERVAL_MS = 15_000;
-const IDLE_THRESHOLD_MS = 60_000;
+const IDLE_THRESHOLD_SECONDS = 60;
 const MAX_CLIENT_HEARTBEAT_SECONDS = 60;
 
+// Quantize shared boundaries once so short, consecutive tasks don't gain or lose seconds.
+function currentSecond() {
+  return Math.floor(Date.now() / 1000);
+}
+
 export function ActivityTracker({ enabled }: { enabled: boolean }) {
-  const { accessToken, activeOrganizationId } = useAuth();
+  const { accessToken, activeOrganizationId, user } = useAuth();
   const pathname = usePathname();
-  const lastUserActivityAt = useRef(Date.now());
-  const lastSentAt = useRef(Date.now());
-  const eventCount = useRef(0);
-  const inFlight = useRef(false);
+  const activeUntil = useRef(0);
 
   useEffect(() => {
-    lastUserActivityAt.current = Date.now();
-    lastSentAt.current = Date.now();
-    eventCount.current = 0;
-  }, [activeOrganizationId, accessToken]);
+    activeUntil.current = currentSecond() + IDLE_THRESHOLD_SECONDS;
+  }, [enabled, user?.id]);
 
   useEffect(() => {
     if (!enabled || !accessToken || !activeOrganizationId) return;
 
-    const markActive = () => {
-      lastUserActivityAt.current = Date.now();
-      eventCount.current = Math.min(eventCount.current + 1, 10000);
-    };
-    const markVisible = () => {
-      if (document.visibilityState === "visible") {
-        markActive();
+    const taskId = taskIdFromPathname(pathname);
+    const foreground = () => document.visibilityState === "visible" && document.hasFocus();
+    let tracking = foreground();
+    let cursor = currentSecond();
+    let playing = isAnyMediaPlaying();
+    let eventCount = 0;
+
+    // Close the old interval before changing the task, organization or activity state.
+    // Network latency must not delay measuring the next interval.
+    const flush = (end = currentSecond()) => {
+      if (!tracking || end <= cursor) return;
+      const start = Math.max(cursor, end - MAX_CLIENT_HEARTBEAT_SECONDS);
+      cursor = end;
+      const activeEnd = playing ? end : Math.max(start, Math.min(end, activeUntil.current));
+      for (const [from, to, active] of [[start, activeEnd, true], [activeEnd, end, false]] as const) {
+        if (from === to) continue;
+        const payload = {
+          task_id: taskId,
+          route: pathname,
+          active_seconds: active ? to - from : 0,
+          idle_seconds: active ? 0 : to - from,
+          event_count: eventCount,
+          started_at: new Date(from * 1000).toISOString(),
+          ended_at: new Date(to * 1000).toISOString(),
+        };
+        eventCount = 0;
+        void recordActivityHeartbeat(accessToken, payload, activeOrganizationId).catch(() => {
+          // A tracking failure must never interrupt annotation or a save.
+        });
       }
     };
+
+    function markActive() {
+      if (!tracking) return;
+      const now = currentSecond();
+      if (!playing && now > activeUntil.current) flush(now);
+      activeUntil.current = now + IDLE_THRESHOLD_SECONDS;
+      eventCount = Math.min(eventCount + 1, 10000);
+    }
+
+    function updatePlayback() {
+      const next = isAnyMediaPlaying();
+      if (playing === next) return;
+      const now = currentSecond();
+      if (now > activeUntil.current) flush(now);
+      playing = next;
+    }
+
+    function pauseTracking() {
+      flush();
+      tracking = false;
+    }
+
+    function syncForeground() {
+      if (!foreground()) {
+        pauseTracking();
+      } else if (!tracking) {
+        cursor = currentSecond();
+        tracking = true;
+        playing = isAnyMediaPlaying();
+        markActive();
+      }
+    }
+
     const activityEvents = ["click", "keydown", "pointerdown", "mousemove", "scroll", "touchstart", "input"];
-    activityEvents.forEach((eventName) => window.addEventListener(eventName, markActive, { passive: true }));
-    document.addEventListener("visibilitychange", markVisible);
-
-    return () => {
-      activityEvents.forEach((eventName) => window.removeEventListener(eventName, markActive));
-      document.removeEventListener("visibilitychange", markVisible);
-    };
-  }, [activeOrganizationId, accessToken, enabled]);
-
-  useEffect(() => {
-    if (!enabled || !accessToken || !activeOrganizationId) return;
-
+    const mediaEvents = ["playing", "pause", "ended", "waiting", "emptied"];
+    activityEvents.forEach((name) => window.addEventListener(name, markActive, { passive: true }));
+    mediaEvents.forEach((name) => document.addEventListener(name, updatePlayback, true));
+    document.addEventListener("visibilitychange", syncForeground);
+    window.addEventListener("focus", syncForeground);
+    window.addEventListener("blur", pauseTracking);
+    window.addEventListener("pagehide", pauseTracking);
+    window.addEventListener("pageshow", syncForeground);
     const intervalId = window.setInterval(() => {
-      if (inFlight.current) return;
-
-      const now = Date.now();
-      const elapsedSeconds = Math.min(
-        MAX_CLIENT_HEARTBEAT_SECONDS,
-        Math.max(0, Math.round((now - lastSentAt.current) / 1000))
-      );
-      if (elapsedSeconds <= 0) return;
-
-      const visible = document.visibilityState === "visible";
-      const mediaPlaying = isAnyMediaPlaying();
-      const recentlyActive = now - lastUserActivityAt.current <= IDLE_THRESHOLD_MS;
-      const active = visible && (recentlyActive || mediaPlaying);
-      const payload = {
-        task_id: taskIdFromPathname(pathname),
-        route: pathname,
-        active_seconds: active ? elapsedSeconds : 0,
-        idle_seconds: active ? 0 : elapsedSeconds,
-        event_count: eventCount.current,
-        started_at: new Date(now - elapsedSeconds * 1000).toISOString(),
-        ended_at: new Date(now).toISOString(),
-      };
-
-      lastSentAt.current = now;
-      eventCount.current = 0;
-      inFlight.current = true;
-      recordActivityHeartbeat(accessToken, payload)
-        .catch(() => {
-          // Tracking should never interrupt annotation work.
-        })
-        .finally(() => {
-          inFlight.current = false;
-        });
+      if (!tracking) return;
+      flush();
+      playing = isAnyMediaPlaying();
     }, HEARTBEAT_INTERVAL_MS);
 
-    return () => window.clearInterval(intervalId);
-  }, [activeOrganizationId, accessToken, enabled, pathname]);
+    return () => {
+      window.clearInterval(intervalId);
+      activityEvents.forEach((name) => window.removeEventListener(name, markActive));
+      mediaEvents.forEach((name) => document.removeEventListener(name, updatePlayback, true));
+      document.removeEventListener("visibilitychange", syncForeground);
+      window.removeEventListener("focus", syncForeground);
+      window.removeEventListener("blur", pauseTracking);
+      window.removeEventListener("pagehide", pauseTracking);
+      window.removeEventListener("pageshow", syncForeground);
+      pauseTracking();
+    };
+  }, [activeOrganizationId, accessToken, enabled, pathname, user?.id]);
 
   return null;
 }

@@ -56,6 +56,12 @@ def get_current_user(
     session_id = payload.get("sid")
     if not session_id or not user.active_session_id or session_id != user.active_session_id:
         raise replaced_session_exception
+    # Background session polling and idle heartbeats are not evidence of user input.
+    # The heartbeat service records presence only for intervals with active time.
+    if request.url.path.endswith("/metrics/activity") or (
+        request.url.path.endswith("/auth/me") and request.query_params.get("session_check") == "true"
+    ):
+        return user
     # Authenticate every request, but record presence at most once per minute.
     # The conditional UPDATE also coalesces requests from other processes.
     now = datetime.now(timezone.utc)

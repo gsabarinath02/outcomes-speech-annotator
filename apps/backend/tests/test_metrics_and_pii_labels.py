@@ -339,6 +339,13 @@ def test_people_activity_combines_user_time_across_organizations(
                 changed_by_id=annotator.id,
                 changed_at=inside_period + timedelta(hours=2),
             ),
+            TaskStatusHistory(
+                task_id=second_task.id,
+                old_status=TaskStatusEnum.NEEDS_REVIEW,
+                new_status=TaskStatusEnum.COMPLETED,
+                changed_by_id=annotator.id,
+                changed_at=inside_period + timedelta(days=1),
+            ),
         ]
     )
     db_session.commit()
@@ -378,6 +385,38 @@ def test_people_activity_combines_user_time_across_organizations(
     assert organizations["Second Organization"]["active_seconds"] == 600
     assert organizations["Second Organization"]["task_active_seconds"] == 420
     assert organizations["Second Organization"]["completed_segments"] == 1
+
+    hourly_url = "/api/v1/metrics/people-activity/hourly"
+    hourly_params = [
+        ("report_date", "2026-08-10"),
+        ("user_id", annotator.id),
+        ("user_id", seed_users["reviewer"].id),
+    ]
+    hourly_response = client.get(hourly_url, headers=auth_headers["admin"], params=hourly_params)
+    assert hourly_response.status_code == 200
+    hourly = hourly_response.json()
+    assert hourly["timezone"] == "Asia/Kolkata"
+    assert [row["hour"] for row in hourly["hourly"]] == list(range(24))
+    assert hourly["hourly"][17]["active_seconds"] == 300
+    assert hourly["hourly"][18]["active_seconds"] == 420
+    assert hourly["hourly"][19]["task_active_seconds"] == 0
+    assert hourly["hourly"][19]["completed_segments"] == 0
+    day = next(row for row in payload["daily"] if row["date"] == "2026-08-10")
+    for metric in ("active_seconds", "task_active_seconds", "idle_seconds", "completed_segments"):
+        assert sum(row[metric] for row in hourly["hourly"]) == day[metric]
+    by_user = {row["user_id"]: row["hourly"] for row in hourly["items"]}
+    assert by_user[annotator.id] == hourly["hourly"]
+    assert sum(row["total_tracked_seconds"] for row in by_user[seed_users["reviewer"].id]) == 0
+
+    next_day = client.get(
+        hourly_url,
+        headers=auth_headers["admin"],
+        params={"report_date": "2026-08-11", "user_id": annotator.id},
+    )
+    assert next_day.status_code == 200
+    assert sum(row["completed_segments"] for row in next_day.json()["hourly"]) == 0
+    denied = client.get(hourly_url, headers=auth_headers["annotator"], params=hourly_params)
+    assert denied.status_code == 403
 
     export_response = client.get(
         "/api/v1/metrics/people-activity/export",
@@ -486,7 +525,7 @@ def test_people_activity_uses_local_calendar_dates_for_midnight_activity(
         status=TaskStatusEnum.COMPLETED,
         last_tagger_id=annotator.id,
     )
-    local_midnight_as_utc = datetime(2026, 8, 11, 19, 12, tzinfo=timezone.utc)
+    local_first_hour_as_utc = datetime(2026, 8, 11, 19, 28, tzinfo=timezone.utc)
     db_session.add_all(
         [
             UserActivityEntry(
@@ -497,15 +536,15 @@ def test_people_activity_uses_local_calendar_dates_for_midnight_activity(
                 active_seconds=600,
                 idle_seconds=60,
                 event_count=4,
-                started_at=local_midnight_as_utc,
-                ended_at=local_midnight_as_utc + timedelta(minutes=11),
+                started_at=local_first_hour_as_utc,
+                ended_at=local_first_hour_as_utc + timedelta(minutes=11),
             ),
             TaskStatusHistory(
                 task_id=task.id,
                 old_status=TaskStatusEnum.IN_PROGRESS,
                 new_status=TaskStatusEnum.COMPLETED,
                 changed_by_id=annotator.id,
-                changed_at=local_midnight_as_utc + timedelta(minutes=5),
+                changed_at=local_first_hour_as_utc + timedelta(minutes=5),
             ),
         ]
     )
@@ -526,6 +565,18 @@ def test_people_activity_uses_local_calendar_dates_for_midnight_activity(
     assert payload["daily"][0]["date"] == "2026-08-12"
     assert payload["daily"][0]["active_seconds"] == 600
     assert payload["daily"][0]["completed_segments"] == 1
+
+    hourly_response = client.get(
+        "/api/v1/metrics/people-activity/hourly",
+        headers=auth_headers["admin"],
+        params={"report_date": "2026-08-12", "user_id": annotator.id},
+    )
+    assert hourly_response.status_code == 200
+    hours = hourly_response.json()["hourly"]
+    assert hours[0]["active_seconds"] == 600
+    assert hours[0]["completed_segments"] == 0
+    assert hours[1]["active_seconds"] == 0
+    assert hours[1]["completed_segments"] == 1
 
 
 def test_people_activity_returns_daily_and_overall_range_totals(
@@ -1098,7 +1149,7 @@ def test_activity_heartbeat_records_time_against_authorized_task(
     db_session,
     seed_users,
 ):
-    now = datetime.now(timezone.utc)
+    now = datetime(2026, 8, 11, 10, 0, tzinfo=timezone.utc)
     upload_job = _create_metrics_upload_job(db_session, seed_users["admin"])
     task = _create_metrics_task(
         db_session,
@@ -1135,6 +1186,75 @@ def test_activity_heartbeat_records_time_against_authorized_task(
     assert entries[0].organization_id == task.organization_id
     assert entries[0].active_seconds == 120
     assert entries[0].idle_seconds == 30
+
+
+def test_activity_heartbeat_retry_and_local_midnight_split(client, auth_headers, db_session, seed_users):
+    actor = seed_users["annotator"]
+    headers = auth_headers["annotator"]
+    heartbeat = {
+        "route": "/tasks",
+        "active_seconds": 15,
+        "event_count": 3,
+        "started_at": "2026-08-11T18:29:55Z",
+        "ended_at": "2026-08-11T18:30:10Z",
+    }
+    for _ in range(2):
+        result = client.post("/api/v1/metrics/activity", headers=headers, json=heartbeat)
+        assert result.status_code == 200
+    entries = db_session.scalars(
+        select(UserActivityEntry).where(UserActivityEntry.user_id == actor.id).order_by(UserActivityEntry.started_at)
+    ).all()
+    assert [row.active_seconds for row in entries] == [5, 10]
+    assert sum(row.event_count for row in entries) == 3
+    assert entries[0].ended_at == entries[1].started_at
+
+    report = client.get(
+        "/api/v1/metrics/people-activity",
+        headers=auth_headers["admin"],
+        params={"user_id": actor.id, "date_from": "2026-08-11", "date_to": "2026-08-12"},
+    ).json()
+    assert report["timezone"] == "Asia/Kolkata"
+    assert [day["active_seconds"] for day in report["daily"]] == [5, 10]
+    for day, hour, seconds in [("2026-08-11", 23, 5), ("2026-08-12", 0, 10)]:
+        hourly = client.get(
+            "/api/v1/metrics/people-activity/hourly",
+            headers=auth_headers["admin"],
+            params={"user_id": actor.id, "report_date": day},
+        ).json()["hourly"]
+        assert hourly[hour]["active_seconds"] == seconds
+        assert sum(row["active_seconds"] for row in hourly) == seconds
+
+
+def test_idle_and_session_checks_do_not_advance_last_activity(client, auth_headers, db_session, seed_users):
+    actor = seed_users["annotator"]
+    headers = auth_headers["annotator"]
+    start = datetime(2025, 8, 11, 10, 0, tzinfo=timezone.utc)
+    actor.last_activity_at = start
+    db_session.commit()
+
+    def record(offset, active):
+        response = client.post("/api/v1/metrics/activity", headers=headers, json={
+            "active_seconds": 15 if active else 0,
+            "idle_seconds": 0 if active else 15,
+            "started_at": (start + timedelta(seconds=offset)).isoformat(),
+            "ended_at": (start + timedelta(seconds=offset + 15)).isoformat(),
+        })
+        assert response.status_code == 200
+
+    record(15, True)
+    record(0, True)
+    record(30, False)
+    assert client.get("/api/v1/auth/me?session_check=true", headers=headers).status_code == 200
+    db_session.refresh(actor)
+    assert metrics_service._as_aware_utc(actor.last_activity_at) == start + timedelta(seconds=30)
+    report = client.get(
+        "/api/v1/metrics/people-activity",
+        headers=auth_headers["admin"],
+        params={"user_id": actor.id, "date_from": "2025-08-11", "date_to": "2025-08-11"},
+    ).json()["overall"]
+    assert report["active_seconds"] == 30
+    assert report["idle_seconds"] == 15
+    assert report["last_activity_at"] == "2025-08-11T10:00:30Z"
 
 
 def test_admin_metrics_normalize_punctuation_and_average_pair_error_rates(

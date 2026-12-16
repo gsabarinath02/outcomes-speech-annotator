@@ -15,6 +15,7 @@ from app.schemas.metrics import (
     ActivityHeartbeatResponse,
     AdminMetricsResponse,
     DeliveryMetricsResponse,
+    PeopleActivityHourlyResponse,
     PeopleActivityResponse,
     TaskProgressResponse,
 )
@@ -110,6 +111,19 @@ def get_people_activity(
             date_from=date_from,
             date_to=date_to,
         )
+    except ServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+@router.get("/people-activity/hourly", response_model=PeopleActivityHourlyResponse)
+def get_people_activity_hourly(
+    report_date: date = Query(),
+    user_id: list[str] | None = Query(default=None),
+    db: Session = Depends(get_db_session),
+    _: User = Depends(require_roles(RoleEnum.ADMIN)),
+):
+    try:
+        return MetricsService(db).get_people_activity_hourly(user_ids=user_id, report_date=report_date)
     except ServiceError as exc:
         raise _http_error(exc) from exc
 

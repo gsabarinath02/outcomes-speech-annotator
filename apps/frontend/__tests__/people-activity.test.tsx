@@ -4,9 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import PeopleActivityPage from "@/app/(dashboard)/admin/people-activity/page";
 
-const { exportPeopleActivity, fetchPeopleActivity, fetchUsers } = vi.hoisted(() => ({
+const { exportPeopleActivity, fetchPeopleActivity, fetchPeopleActivityHourly, fetchUsers } = vi.hoisted(() => ({
   exportPeopleActivity: vi.fn(),
   fetchPeopleActivity: vi.fn(),
+  fetchPeopleActivityHourly: vi.fn(),
   fetchUsers: vi.fn(),
 }));
 
@@ -25,6 +26,7 @@ vi.mock("@/components/auth-provider", () => ({
 vi.mock("@/lib/api", () => ({
   exportPeopleActivity: (...args: unknown[]) => exportPeopleActivity(...args),
   fetchPeopleActivity: (...args: unknown[]) => fetchPeopleActivity(...args),
+  fetchPeopleActivityHourly: (...args: unknown[]) => fetchPeopleActivityHourly(...args),
   fetchUsers: (...args: unknown[]) => fetchUsers(...args),
 }));
 
@@ -254,11 +256,11 @@ describe("PeopleActivityPage", () => {
     expect(within(rangeTotals).getByText("6h 0m")).toBeInTheDocument();
     expect(within(rangeTotals).getByText("1h 0m")).toBeInTheDocument();
     expect(within(rangeTotals).getByText("75")).toBeInTheDocument();
-    expect(within(rangeTotals).getByText("4m")).toBeInTheDocument();
+    expect(within(rangeTotals).getByText("4m 48s")).toBeInTheDocument();
     expect(within(rangeTotals).getByText("10.71/hr")).toBeInTheDocument();
     expect(within(rangeTotals).getByText("85.7%")).toBeInTheDocument();
 
-    expect(screen.getByRole("row", { name: /Aug 9, 2026 Team total 0s 0s 0s 0/ })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /Aug 9, 2026 .*Team total 0s 0s 0s 0/ })).toBeInTheDocument();
     expect(screen.getByRole("row", { name: /Aug 10, 2026 Annotator One/ })).toBeInTheDocument();
     expect(screen.getByRole("row", { name: /Aug 10, 2026 Reviewer Two/ })).toBeInTheDocument();
     expect(screen.getAllByText("No activity").length).toBeGreaterThan(0);
@@ -267,6 +269,43 @@ describe("PeopleActivityPage", () => {
     expect(screen.getByText("Iris")).toBeInTheDocument();
     expect(screen.getByText("Flora")).toBeInTheDocument();
     expect(screen.getByText("1h 40m task time")).toBeInTheDocument();
+  });
+
+  it("loads one day's hourly totals on expansion and switches person without refetching", async () => {
+    fetchPeopleActivityHourly.mockResolvedValue({
+      date: "2026-08-10",
+      timezone: "Asia/Kolkata",
+      hourly: [
+        { ...emptyDaily, hour: 8 },
+        { ...summary, completed_segments: 11, hour: 9 },
+      ],
+      items: [
+        { user_id: "user-1", hourly: [{ ...summary, completed_segments: 7, hour: 9 }] },
+        { user_id: "user-2", hourly: [{ ...summary, completed_segments: 4, hour: 9 }] },
+      ],
+    });
+
+    render(<PeopleActivityPage />);
+    const expand = await screen.findByRole("button", { name: "Show hourly trends for Aug 10, 2026" });
+    expect(fetchPeopleActivityHourly).not.toHaveBeenCalled();
+    fireEvent.click(expand);
+    const hourly = await screen.findByRole("table", { name: "Hourly activity" });
+    expect(fetchPeopleActivityHourly).toHaveBeenCalledWith(
+      "admin-token", "2026-08-10", ["user-1", "user-2"], expect.any(AbortSignal),
+    );
+    expect(screen.getByText(/Asia\/Kolkata/)).toBeInTheDocument();
+    expect(within(hourly).getByRole("rowheader", { name: "08:00" })).toBeInTheDocument();
+    expect(within(hourly).getByText("11")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Show activity for" }), {
+      target: { value: "user-1" },
+    });
+    expect(within(hourly).getByText("7")).toBeInTheDocument();
+    expect(within(hourly).queryByText("11")).not.toBeInTheDocument();
+    expect(fetchPeopleActivityHourly).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide hourly trends for Aug 10, 2026" }));
+    expect(screen.queryByRole("table", { name: "Hourly activity" })).not.toBeInTheDocument();
   });
 
   it("applies multiple selected people and exports with the applied userIds array", async () => {

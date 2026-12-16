@@ -228,11 +228,28 @@ class PeopleActivityUser(BaseModel):
 
 class PeopleActivityResponse(BaseModel):
     generated_at: datetime
+    timezone: str
     date_from: date
     date_to: date
     overall: PeopleActivitySummary
     daily: list[PeopleActivityDaily]
     items: list[PeopleActivityUser]
+
+
+class PeopleActivityHour(PeopleActivitySummary):
+    hour: int
+
+
+class PeopleActivityHourlyUser(BaseModel):
+    user_id: str
+    hourly: list[PeopleActivityHour]
+
+
+class PeopleActivityHourlyResponse(BaseModel):
+    date: date
+    timezone: str
+    hourly: list[PeopleActivityHour]
+    items: list[PeopleActivityHourlyUser]
 
 
 class TaskSourceErrorMetric(BaseModel):

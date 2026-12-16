@@ -96,7 +96,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (checkInFlight) return;
       checkInFlight = true;
       try {
-        const currentUser = await fetchCurrentUser(accessToken);
+        const currentUser = await fetchCurrentUser(accessToken, { sessionCheck: true });
         if (!cancelled) {
           setUser(currentUser);
           setActiveOrganizationIdState((current) => resolveActiveOrganizationId(currentUser, current));

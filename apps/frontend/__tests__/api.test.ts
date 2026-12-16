@@ -20,6 +20,7 @@ import {
   fetchUsers,
   exportPeopleActivity,
   login,
+  recordActivityHeartbeat,
   resetUserPassword,
   startTask,
   updateUser,
@@ -34,6 +35,44 @@ function deferredResponse() {
   const promise = new Promise<Response>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+describe("activity heartbeat delivery", () => {
+  const payload = {
+    task_id: "first",
+    active_seconds: 8,
+    idle_seconds: 0,
+    event_count: 2,
+    started_at: "2026-12-12T04:00:00Z",
+    ended_at: "2026-12-12T04:00:08Z",
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("retries a transient failure once with the original organization and interval", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("busy", { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ recorded: true }));
+    const request = recordActivityHeartbeat("token", payload, "original-org");
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(request).resolves.toEqual({ recorded: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(init?.keepalive).toBe(true);
+      expect(init?.body).toEqual(JSON.stringify(payload));
+      expect(new Headers(init?.headers).get("X-Organization-ID")).toBe("original-org");
+    }
+  });
+
+  it("does not retry an authorization failure", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("denied", { status: 403 }));
+    await expect(recordActivityHeartbeat("token", payload, "org")).rejects.toMatchObject({ status: 403 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("shared session refresh", () => {
   afterEach(() => {

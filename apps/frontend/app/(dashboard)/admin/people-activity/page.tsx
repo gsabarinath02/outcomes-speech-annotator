@@ -3,14 +3,15 @@
 import type {
   AdminUser,
   PeopleActivityDaily,
+  PeopleActivityHourlyResponse,
   PeopleActivityResponse,
   PeopleActivitySummary,
 } from "@outcomes/shared-types";
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useState } from "react";
 
 import { useAuth } from "@/components/auth-provider";
 import { PeopleMultiSelect } from "@/components/people-multi-select";
-import { exportPeopleActivity, fetchPeopleActivity, fetchUsers } from "@/lib/api";
+import { exportPeopleActivity, fetchPeopleActivity, fetchPeopleActivityHourly, fetchUsers } from "@/lib/api";
 
 interface ActivityFilters {
   userIds: string[];
@@ -40,15 +41,17 @@ function formatDuration(seconds: number): string {
   const safeSeconds = Math.max(0, Math.round(seconds));
   const hours = Math.floor(safeSeconds / 3600);
   const minutes = Math.floor((safeSeconds % 3600) / 60);
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m`;
+  const remainder = safeSeconds % 60;
+  const secondsLabel = remainder ? ` ${remainder}s` : "";
+  if (hours > 0) return `${hours}h ${minutes}m${secondsLabel}`;
+  if (minutes > 0) return `${minutes}m${secondsLabel}`;
   return `${safeSeconds}s`;
 }
 
-function formatDateTime(value: string | null): string {
+function formatDateTime(value: string | null, timeZone?: string): string {
   if (!value) return "No activity";
   const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? "No activity" : parsed.toLocaleString();
+  return Number.isNaN(parsed.getTime()) ? "No activity" : parsed.toLocaleString(undefined, { timeZone });
 }
 
 function formatDate(value: string): string {
@@ -78,7 +81,11 @@ function downloadBlob(blob: Blob, filename: string): void {
   URL.revokeObjectURL(url);
 }
 
-function MetricCells({ summary }: { summary: PeopleActivitySummary }) {
+function MetricCells({ summary, completionScale = 0, timeZone }: {
+  summary: PeopleActivitySummary;
+  completionScale?: number;
+  timeZone?: string;
+}) {
   return (
     <>
       <td className="whitespace-nowrap px-3 py-3 font-semibold text-[#241f43]">
@@ -92,6 +99,14 @@ function MetricCells({ summary }: { summary: PeopleActivitySummary }) {
       </td>
       <td className="whitespace-nowrap px-3 py-3 font-semibold text-[#241f43]">
         {summary.completed_segments}
+        {completionScale > 0 ? (
+          <div aria-hidden="true" className="mt-1 h-1.5 w-20 overflow-hidden rounded-full bg-[#eee8f5]">
+            <div
+              className="h-full rounded-full bg-[#7750b1]"
+              style={{ width: `${(summary.completed_segments / completionScale) * 100}%` }}
+            />
+          </div>
+        ) : null}
       </td>
       <td className="whitespace-nowrap px-3 py-3 text-[#55506d]">
         {summary.average_active_seconds_per_segment === null
@@ -104,19 +119,145 @@ function MetricCells({ summary }: { summary: PeopleActivitySummary }) {
       <td className="whitespace-nowrap px-3 py-3 text-[#55506d]">
         {summary.focus_rate === null ? "-" : `${(summary.focus_rate * 100).toFixed(1)}%`}
       </td>
-      <td className="min-w-[170px] px-3 py-3 text-[#706a87]">{formatDateTime(summary.last_activity_at)}</td>
+      <td className="min-w-[170px] px-3 py-3 text-[#706a87]">
+        {formatDateTime(summary.last_activity_at, timeZone)}
+      </td>
     </>
   );
 }
 
-function DailyRows({ daily, report }: { daily: PeopleActivityDaily; report: PeopleActivityResponse }) {
+function HourlyActivity({ accessToken, date, people }: {
+  accessToken: string;
+  date: string;
+  people: PeopleActivityResponse["items"];
+}) {
+  const [activity, setActivity] = useState<PeopleActivityHourlyResponse | null>(null);
+  const [personId, setPersonId] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const userIds = people.map((person) => person.user_id);
+    fetchPeopleActivityHourly(accessToken, date, userIds, controller.signal)
+      .then((response) => {
+        if (!controller.signal.aborted) setActivity(response);
+      })
+      .catch((loadError: unknown) => {
+        if (controller.signal.aborted) return;
+        setError(loadError instanceof Error ? loadError.message : "Could not load hourly activity.");
+      });
+    return () => controller.abort();
+  }, [accessToken, attempt, date, people]);
+
+  if (error) {
+    return (
+      <div className="oa-alert-error flex items-center gap-3">
+        <span role="alert">{error}</span>
+        <button
+          className="oa-btn-secondary"
+          type="button"
+          onClick={() => {
+            setError(null);
+            setAttempt((count) => count + 1);
+          }}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+  if (!activity) return <p role="status" className="text-[#706a87]">Loading hourly activity...</p>;
+
+  const hours = personId
+    ? activity.items.find((person) => person.user_id === personId)?.hourly ?? []
+    : activity.hourly;
+  const completionScale = Math.max(0, ...hours.map((hour) => hour.completed_segments));
+  const hasActivity = hours.some((hour) => hour.total_tracked_seconds > 0 || hour.completed_segments > 0);
+  return (
+    <div className="rounded-xl border border-[#ece5f4] bg-white">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div>
+          <h4 className="font-semibold text-[#241f43]">Hourly trends · {formatDate(date)}</h4>
+          <p className="text-xs text-[#706a87]">
+            {activity.timezone} · Tracked time is grouped by when each activity entry starts.
+          </p>
+        </div>
+        <label className="flex items-center gap-2 text-xs font-semibold text-[#5f5878]">
+          Show activity for
+          <select
+            className="oa-input"
+            value={personId}
+            onChange={(event) => setPersonId(event.target.value)}
+          >
+            <option value="">Team total</option>
+            {people.map((person) => (
+              <option key={person.user_id} value={person.user_id}>{person.user_name}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {hasActivity ? (
+        <table aria-label="Hourly activity" className="w-full text-left text-sm">
+          <thead className="bg-[#faf7fd] text-[11px] uppercase tracking-[0.1em] text-[#746c8d]">
+            <tr>
+              <th scope="col" className="px-3 py-3">Hour starting</th>
+              <th scope="col" className="px-3 py-3">Active</th>
+              <th scope="col" className="px-3 py-3">Task time</th>
+              <th scope="col" className="px-3 py-3">Idle</th>
+              <th scope="col" className="px-3 py-3">Done</th>
+              <th scope="col" className="px-3 py-3">Avg / segment</th>
+              <th scope="col" className="px-3 py-3">Efficiency</th>
+              <th scope="col" className="px-3 py-3">Focus</th>
+              <th scope="col" className="px-3 py-3">Last activity</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#eee8f5]">
+            {hours.map((hour) => (
+              <tr key={hour.hour}>
+                <th scope="row" className="whitespace-nowrap px-3 py-3 font-semibold text-[#241f43]">
+                  {String(hour.hour).padStart(2, "0")}:00
+                </th>
+                <MetricCells summary={hour} completionScale={completionScale} timeZone={activity.timezone} />
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="border-t border-[#ece5f4] px-4 py-5 text-[#706a87]">
+          No hourly activity was recorded for this selection.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function DailyRows({ accessToken, daily, report }: {
+  accessToken: string;
+  daily: PeopleActivityDaily;
+  report: PeopleActivityResponse;
+}) {
   const dateLabel = formatDate(daily.date);
+  const [expanded, setExpanded] = useState(false);
+  const hourlyId = useId();
   return (
     <Fragment>
       <tr className="bg-[#f5effb]">
-        <td className="whitespace-nowrap px-3 py-3 font-semibold text-[#241f43]">{dateLabel}</td>
+        <td className="whitespace-nowrap px-3 py-3 font-semibold text-[#241f43]">
+          <div>{dateLabel}</div>
+          <button
+            aria-controls={hourlyId}
+            aria-expanded={expanded}
+            aria-label={`${expanded ? "Hide" : "Show"} hourly trends for ${dateLabel}`}
+            className="mt-1 rounded text-xs text-[#54407c] underline underline-offset-2"
+            type="button"
+            onClick={() => setExpanded(!expanded)}
+          >
+            {expanded ? "Hide hourly trends" : "Hourly trends"}
+          </button>
+        </td>
         <td className="min-w-[220px] px-3 py-3 font-semibold text-[#241f43]">Team total</td>
-        <MetricCells summary={daily} />
+        <MetricCells summary={daily} timeZone={report.timezone} />
       </tr>
       {report.items.map((item) => {
         const userDaily = item.daily.find((entry) => entry.date === daily.date);
@@ -128,10 +269,15 @@ function DailyRows({ daily, report }: { daily: PeopleActivityDaily; report: Peop
               <p className="font-semibold text-[#241f43]">{item.user_name}</p>
               <p className="text-xs text-[#706a87]">{item.role}</p>
             </td>
-            <MetricCells summary={userDaily} />
+            <MetricCells summary={userDaily} timeZone={report.timezone} />
           </tr>
         );
       })}
+      <tr hidden={!expanded} id={hourlyId} className="bg-[#fbf9fd]">
+        <td className="px-4 py-4" colSpan={10}>
+          {expanded ? <HourlyActivity accessToken={accessToken} date={daily.date} people={report.items} /> : null}
+        </td>
+      </tr>
     </Fragment>
   );
 }
@@ -315,7 +461,9 @@ export default function PeopleActivityPage() {
         <div className="flex items-center justify-between border-b border-[#ece5f4] px-5 py-3">
           <div>
             <h3 className="font-semibold text-[#241f43]">Daily activity</h3>
-            <p className="text-xs text-[#706a87]">Team totals with each selected person underneath.</p>
+            <p className="text-xs text-[#706a87]">
+              {report?.timezone && `${report.timezone} · `}Focus is the share of active time spent on tasks.
+            </p>
           </div>
         </div>
         <div className="overflow-x-auto">
@@ -341,8 +489,10 @@ export default function PeopleActivityPage() {
                     Loading activity...
                   </td>
                 </tr>
-              ) : report?.daily.length ? (
-                report.daily.map((daily) => <DailyRows daily={daily} key={daily.date} report={report} />)
+              ) : accessToken && report?.daily.length ? (
+                report.daily.map((daily) => (
+                  <DailyRows accessToken={accessToken} daily={daily} key={daily.date} report={report} />
+                ))
               ) : (
                 <tr>
                   <td className="px-4 py-8 text-center text-[#706a87]" colSpan={10}>
@@ -408,7 +558,7 @@ export default function PeopleActivityPage() {
                             </div>
                           </div>
                         </td>
-                        <MetricCells summary={item.overall} />
+                        <MetricCells summary={item.overall} timeZone={report.timezone} />
                       </tr>
                       {expanded
                         ? item.organizations.map((organization) => (
@@ -419,7 +569,7 @@ export default function PeopleActivityPage() {
                                   {formatDuration(organization.task_active_seconds)} task time
                                 </p>
                               </td>
-                              <MetricCells summary={organization} />
+                              <MetricCells summary={organization} timeZone={report.timezone} />
                             </tr>
                           ))
                         : null}

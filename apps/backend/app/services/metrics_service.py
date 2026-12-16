@@ -1,13 +1,17 @@
 import re
 import unicodedata
+import uuid
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from rapidfuzz.distance import Levenshtein
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import Integer, and_, case, cast, extract, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, aliased, load_only
 
 from app.core.config import get_settings
@@ -31,6 +35,9 @@ from app.schemas.metrics import (
     ModelTranscriptMetric,
     PIIMetrics,
     PeopleActivityDaily,
+    PeopleActivityHour,
+    PeopleActivityHourlyResponse,
+    PeopleActivityHourlyUser,
     PeopleActivityOrganization,
     PeopleActivityResponse,
     PeopleActivitySummary,
@@ -292,6 +299,12 @@ def _report_date_expression(timestamp_column: Any, dialect_name: str, report_tim
     return func.date(timestamp_column, _sqlite_timezone_modifier(report_timezone, reference_date))
 
 
+def _report_hour_expression(timestamp_column: Any, dialect_name: str, report_timezone: ZoneInfo, reference_date: date):
+    if dialect_name.startswith("postgres"):
+        return cast(extract("hour", func.timezone(report_timezone.key, timestamp_column)), Integer)
+    return cast(func.strftime("%H", timestamp_column, _sqlite_timezone_modifier(report_timezone, reference_date)), Integer)
+
+
 def _minutes_between(start: datetime | None, end: datetime | None) -> float | None:
     start_utc = _as_aware_utc(start)
     end_utc = _as_aware_utc(end)
@@ -421,8 +434,10 @@ class MetricsService:
         if reported_seconds <= 0:
             return ActivityHeartbeatResponse(recorded=False)
 
-        elapsed_seconds = max(1, int(round((ended_at - started_at).total_seconds())))
-        allowed_seconds = min(MAX_HEARTBEAT_SECONDS, elapsed_seconds)
+        started_at = max(started_at, ended_at - timedelta(seconds=MAX_HEARTBEAT_SECONDS))
+        allowed_seconds = round((ended_at - started_at).total_seconds())
+        if not allowed_seconds:
+            return ActivityHeartbeatResponse(recorded=False)
         if reported_seconds > allowed_seconds:
             active_ratio = active_seconds / reported_seconds if reported_seconds else 0
             active_seconds = int(round(allowed_seconds * active_ratio))
@@ -430,27 +445,62 @@ class MetricsService:
 
         task_id = payload.task_id
         if task_id:
-            task = self.db.get(AnnotationTask, task_id)
+            task = self.db.get(AnnotationTask, task_id, options=[
+                load_only(AnnotationTask.organization_id, AnnotationTask.assignee_id),
+            ])
             if not task or task.organization_id != organization_id:
                 raise ServiceError("Task not found in selected organization", status_code=404)
             if actor.role != RoleEnum.ADMIN and task.assignee_id != actor.id:
                 raise ServiceError("Cannot track time against a task assigned to another user", status_code=403)
 
-        self.db.add(
-            UserActivityEntry(
-                organization_id=organization_id,
-                user_id=actor.id,
-                task_id=task_id,
-                route=payload.route,
-                active_seconds=active_seconds,
-                idle_seconds=idle_seconds,
-                event_count=payload.event_count,
-                started_at=started_at,
-                ended_at=ended_at,
-            )
+        # Keep each stored interval within one reporting hour, including local midnight.
+        # New clients send separate active and idle intervals. For legacy mixed
+        # heartbeats we only know totals, so distribute them proportionally.
+        local_start = started_at.astimezone(_report_timezone())
+        boundary = started_at + timedelta(
+            minutes=60 - local_start.minute, seconds=-local_start.second, microseconds=-local_start.microsecond
         )
+        intervals = [(started_at, ended_at, active_seconds, idle_seconds)]
+        if boundary < ended_at:
+            fraction = (boundary - started_at) / (ended_at - started_at)
+            first_total = round((active_seconds + idle_seconds) * fraction)
+            first_active = round(active_seconds * fraction)
+            first_idle = first_total - first_active
+            intervals = [
+                (started_at, boundary, first_active, first_idle),
+                (boundary, ended_at, active_seconds - first_active, idle_seconds - first_idle),
+            ]
+
+        # A timeout may happen after commit. Deduplicate concurrent retries atomically
+        # using the existing primary key, even when different workers receive them.
+        rows = []
+        for start, end, active, idle in intervals:
+            if not active and not idle:
+                continue
+            interval_key = f"activity:{actor.id}:{start.isoformat()}:{end.isoformat()}"
+            rows.append({
+                "id": str(uuid.uuid5(uuid.NAMESPACE_URL, interval_key)),
+                "organization_id": organization_id,
+                "user_id": actor.id,
+                "task_id": task_id,
+                "route": payload.route,
+                "active_seconds": active,
+                "idle_seconds": idle,
+                "event_count": 0 if rows else payload.event_count,
+                "started_at": start,
+                "ended_at": end,
+            })
+        insert = sqlite_insert if self.db.get_bind().dialect.name == "sqlite" else postgres_insert
+        self.db.execute(insert(UserActivityEntry).values(rows).on_conflict_do_nothing(index_elements=["id"]))
         if active_seconds > 0:
-            actor.last_activity_at = ended_at
+            last_active = min(ended_at, datetime.now(timezone.utc))
+            self.db.execute(
+                update(User)
+                .where(User.id == actor.id, User.active_session_id == actor.active_session_id)
+                .where(or_(User.last_activity_at.is_(None), User.last_activity_at < last_active))
+                .values(last_activity_at=last_active)
+                .execution_options(synchronize_session=False)
+            )
         self.db.commit()
         return ActivityHeartbeatResponse(recorded=True)
 
@@ -468,19 +518,7 @@ class MetricsService:
         if resolved_date_from > resolved_date_to:
             raise ServiceError("From date must be on or before to date", status_code=422)
 
-        requested_user_ids = list(dict.fromkeys(user_ids or []))
-        user_query = select(User).order_by(User.full_name.asc(), User.email.asc())
-        if requested_user_ids:
-            user_query = user_query.where(User.id.in_(requested_user_ids))
-        else:
-            user_query = user_query.where(User.is_active.is_(True))
-        users = list(self.db.execute(user_query).scalars().all())
-        found_ids = {user.id for user in users}
-        missing_ids = [user_id for user_id in requested_user_ids if user_id not in found_ids]
-        if missing_ids:
-            raise ServiceError(f"User not found: {missing_ids[0]}", status_code=404)
-
-        selected_user_ids = [user.id for user in users]
+        users = self._people_activity_users(user_ids)
         period_start = _local_day_start_utc(resolved_date_from, report_timezone)
         period_end = _local_day_end_utc(resolved_date_to, report_timezone)
 
@@ -489,135 +527,34 @@ class MetricsService:
             for offset in range((resolved_date_to - resolved_date_from).days + 1)
         ]
 
-        def new_stats() -> dict[str, Any]:
-            return {
-                "active_seconds": 0,
-                "task_active_seconds": 0,
-                "idle_seconds": 0,
-                "completed_segments": 0,
-                "last_activity_at": None,
-            }
-
-        def sum_stats(stats_rows: list[dict[str, Any]]) -> dict[str, Any]:
-            total = new_stats()
-            for stats in stats_rows:
-                total["active_seconds"] += int(stats.get("active_seconds") or 0)
-                total["task_active_seconds"] += int(stats.get("task_active_seconds") or 0)
-                total["idle_seconds"] += int(stats.get("idle_seconds") or 0)
-                total["completed_segments"] += int(stats.get("completed_segments") or 0)
-                last_activity_at = _as_aware_utc(stats.get("last_activity_at"))
-                if last_activity_at and (
-                    not total["last_activity_at"] or last_activity_at > total["last_activity_at"]
-                ):
-                    total["last_activity_at"] = last_activity_at
-            return total
-
-        def daily_summary(activity_date: date, stats_rows: list[dict[str, Any]]) -> PeopleActivityDaily:
+        def daily_summary(activity_date: date, stats_rows: Iterable[dict[str, Any]]) -> PeopleActivityDaily:
             return PeopleActivityDaily(
                 date=activity_date,
-                **self._people_activity_summary(sum_stats(stats_rows)).model_dump(),
+                **self._people_activity_summary(self._sum_people_activity_stats(stats_rows)).model_dump(),
             )
 
-        grouped: dict[tuple[str, str, date], dict[str, Any]] = {}
-        organizations: dict[str, Organization] = {}
-        if selected_user_ids:
-            dialect_name = self.db.get_bind().dialect.name
-            activity_date_expr = _report_date_expression(
-                UserActivityEntry.started_at,
-                dialect_name,
-                report_timezone,
-                resolved_date_from,
-            )
-            activity_rows = self.db.execute(
-                select(
-                    UserActivityEntry.user_id,
-                    UserActivityEntry.organization_id,
-                    activity_date_expr.label("activity_date"),
-                    func.coalesce(func.sum(UserActivityEntry.active_seconds), 0).label("active_seconds"),
-                    func.coalesce(func.sum(UserActivityEntry.idle_seconds), 0).label("idle_seconds"),
-                    func.coalesce(
-                        func.sum(
-                            case(
-                                (UserActivityEntry.task_id.is_not(None), UserActivityEntry.active_seconds),
-                                else_=0,
-                            )
-                        ),
-                        0,
-                    ).label("task_active_seconds"),
-                    func.max(UserActivityEntry.ended_at).label("last_activity_at"),
+        dialect_name = self.db.get_bind().dialect.name
+        metrics = self._group_people_activity(
+            [user.id for user in users],
+            period_start,
+            period_end,
+            lambda timestamp: _report_date_expression(
+                timestamp, dialect_name, report_timezone, resolved_date_from,
+            ),
+        )
+        grouped = {
+            (user_id, organization_id, _as_date(bucket)): stats
+            for (user_id, organization_id, bucket), stats in metrics.items()
+        }
+        organization_ids = {organization_id for _, organization_id, _ in grouped}
+        organizations = {}
+        if organization_ids:
+            organizations = {
+                organization.id: organization
+                for organization in self.db.scalars(
+                    select(Organization).where(Organization.id.in_(organization_ids))
                 )
-                .where(UserActivityEntry.user_id.in_(selected_user_ids))
-                .where(UserActivityEntry.started_at >= period_start)
-                .where(UserActivityEntry.started_at <= period_end)
-                .group_by(UserActivityEntry.user_id, UserActivityEntry.organization_id, activity_date_expr)
-            ).all()
-
-            terminal_statuses = [
-                TaskStatusEnum.COMPLETED,
-                TaskStatusEnum.NEEDS_REVIEW,
-                TaskStatusEnum.REVIEWED,
-                TaskStatusEnum.APPROVED,
-            ]
-            first_completion = (
-                select(
-                    TaskStatusHistory.changed_by_id.label("user_id"),
-                    TaskStatusHistory.task_id.label("task_id"),
-                    func.min(TaskStatusHistory.changed_at).label("first_completed_at"),
-                )
-                .where(TaskStatusHistory.changed_by_id.in_(selected_user_ids))
-                .where(TaskStatusHistory.new_status.in_(terminal_statuses))
-                .group_by(TaskStatusHistory.changed_by_id, TaskStatusHistory.task_id)
-                .subquery()
-            )
-            completion_date_expr = _report_date_expression(
-                first_completion.c.first_completed_at,
-                dialect_name,
-                report_timezone,
-                resolved_date_from,
-            )
-            completion_rows = self.db.execute(
-                select(
-                    first_completion.c.user_id,
-                    AnnotationTask.organization_id,
-                    completion_date_expr.label("activity_date"),
-                    func.count().label("completed_segments"),
-                )
-                .join(AnnotationTask, AnnotationTask.id == first_completion.c.task_id)
-                .where(first_completion.c.first_completed_at >= period_start)
-                .where(first_completion.c.first_completed_at <= period_end)
-                .group_by(first_completion.c.user_id, AnnotationTask.organization_id, completion_date_expr)
-            ).all()
-
-            organization_ids = {
-                row.organization_id for row in [*activity_rows, *completion_rows]
             }
-            if organization_ids:
-                organizations = {
-                    organization.id: organization
-                    for organization in self.db.execute(
-                        select(Organization).where(Organization.id.in_(organization_ids))
-                    ).scalars()
-                }
-
-            for row in activity_rows:
-                stats = grouped.setdefault(
-                    (row.user_id, row.organization_id, _as_date(row.activity_date)),
-                    new_stats(),
-                )
-                stats["active_seconds"] += int(row.active_seconds or 0)
-                stats["task_active_seconds"] += int(row.task_active_seconds or 0)
-                stats["idle_seconds"] += int(row.idle_seconds or 0)
-                last_activity_at = _as_aware_utc(row.last_activity_at)
-                if last_activity_at and (
-                    not stats["last_activity_at"] or last_activity_at > stats["last_activity_at"]
-                ):
-                    stats["last_activity_at"] = last_activity_at
-            for row in completion_rows:
-                stats = grouped.setdefault(
-                    (row.user_id, row.organization_id, _as_date(row.activity_date)),
-                    new_stats(),
-                )
-                stats["completed_segments"] += int(row.completed_segments or 0)
 
         team_daily = [
             daily_summary(
@@ -626,7 +563,7 @@ class MetricsService:
             )
             for report_date in report_dates
         ]
-        team_overall = self._people_activity_summary(sum_stats(list(grouped.values())))
+        team_overall = self._people_activity_summary(self._sum_people_activity_stats(grouped.values()))
 
         items: list[PeopleActivityUser] = []
         for user in users:
@@ -654,7 +591,7 @@ class MetricsService:
                 organization = organizations.get(organization_id)
                 if not organization:
                     continue
-                organization_stats = sum_stats(
+                organization_stats = self._sum_people_activity_stats(
                     [
                         stats
                         for (row_user_id, row_organization_id, _), stats in grouped.items()
@@ -678,7 +615,7 @@ class MetricsService:
                     user_email=user.email,
                     role=user.role.value,
                     is_active=user.is_active,
-                    overall=self._people_activity_summary(sum_stats(user_stats)),
+                    overall=self._people_activity_summary(self._sum_people_activity_stats(user_stats)),
                     daily=user_daily,
                     organizations=organization_rows,
                 )
@@ -686,12 +623,192 @@ class MetricsService:
 
         return PeopleActivityResponse(
             generated_at=datetime.now(timezone.utc),
+            timezone=report_timezone.key,
             date_from=resolved_date_from,
             date_to=resolved_date_to,
             overall=team_overall,
             daily=team_daily,
             items=items,
         )
+
+    def get_people_activity_hourly(
+        self,
+        *,
+        user_ids: list[str] | None,
+        report_date: date,
+    ) -> PeopleActivityHourlyResponse:
+        report_timezone = _report_timezone()
+        dialect_name = self.db.get_bind().dialect.name
+        users = self._people_activity_users(user_ids)
+        grouped = self._group_people_activity(
+            [user.id for user in users],
+            _local_day_start_utc(report_date, report_timezone),
+            _local_day_end_utc(report_date, report_timezone),
+            lambda timestamp: _report_hour_expression(timestamp, dialect_name, report_timezone, report_date),
+        )
+        team_hours = defaultdict(list)
+        user_hours = defaultdict(list)
+        for (user_id, _, hour), stats in grouped.items():
+            team_hours[hour].append(stats)
+            user_hours[user_id, hour].append(stats)
+
+        def hourly_summary(hour: int, stats_rows: list[dict[str, Any]]) -> PeopleActivityHour:
+            return PeopleActivityHour(
+                hour=hour,
+                **self._people_activity_summary(self._sum_people_activity_stats(stats_rows)).model_dump(),
+            )
+
+        return PeopleActivityHourlyResponse(
+            date=report_date,
+            timezone=report_timezone.key,
+            hourly=[hourly_summary(hour, team_hours[hour]) for hour in range(24)],
+            items=[
+                PeopleActivityHourlyUser(
+                    user_id=user.id,
+                    hourly=[hourly_summary(hour, user_hours[user.id, hour]) for hour in range(24)],
+                )
+                for user in users
+            ],
+        )
+
+    def _people_activity_users(self, user_ids: list[str] | None) -> list[User]:
+        requested_user_ids = list(dict.fromkeys(user_ids or []))
+        user_query = select(User).order_by(User.full_name.asc(), User.email.asc())
+        if requested_user_ids:
+            user_query = user_query.where(User.id.in_(requested_user_ids))
+        else:
+            user_query = user_query.where(User.is_active.is_(True))
+        users = list(self.db.execute(user_query).scalars().all())
+        found_ids = {user.id for user in users}
+        missing_ids = [user_id for user_id in requested_user_ids if user_id not in found_ids]
+        if missing_ids:
+            raise ServiceError(f"User not found: {missing_ids[0]}", status_code=404)
+        return users
+
+    def _group_people_activity(
+        self,
+        selected_user_ids: list[str],
+        period_start: datetime,
+        period_end: datetime,
+        bucket_expression: Callable[[Any], Any],
+    ) -> dict[tuple[str, str, Any], dict[str, Any]]:
+        grouped: dict[tuple[str, str, Any], dict[str, Any]] = {}
+        if not selected_user_ids:
+            return grouped
+
+        # Attribute each heartbeat to its start, as in the daily report.
+        activity_bucket = bucket_expression(UserActivityEntry.started_at)
+        activity_rows = self.db.execute(
+            select(
+                UserActivityEntry.user_id,
+                UserActivityEntry.organization_id,
+                activity_bucket.label("bucket"),
+                func.coalesce(func.sum(UserActivityEntry.active_seconds), 0).label("active_seconds"),
+                func.coalesce(func.sum(UserActivityEntry.idle_seconds), 0).label("idle_seconds"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (UserActivityEntry.task_id.is_not(None), UserActivityEntry.active_seconds),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("task_active_seconds"),
+                func.max(case(
+                    (UserActivityEntry.active_seconds > 0, UserActivityEntry.ended_at),
+                )).label("last_activity_at"),
+            )
+            .where(UserActivityEntry.user_id.in_(selected_user_ids))
+            .where(UserActivityEntry.started_at >= period_start)
+            .where(UserActivityEntry.started_at <= period_end)
+            .group_by(UserActivityEntry.user_id, UserActivityEntry.organization_id, activity_bucket)
+        ).all()
+
+        terminal_statuses = [
+            TaskStatusEnum.COMPLETED,
+            TaskStatusEnum.NEEDS_REVIEW,
+            TaskStatusEnum.REVIEWED,
+            TaskStatusEnum.APPROVED,
+        ]
+        first_completion = (
+            select(
+                TaskStatusHistory.changed_by_id.label("user_id"),
+                TaskStatusHistory.task_id.label("task_id"),
+                func.min(TaskStatusHistory.changed_at).label("first_completed_at"),
+            )
+            .where(TaskStatusHistory.changed_by_id.in_(selected_user_ids))
+            .where(TaskStatusHistory.new_status.in_(terminal_statuses))
+            .where(TaskStatusHistory.changed_at >= period_start)
+            .where(TaskStatusHistory.changed_at <= period_end)
+            .group_by(TaskStatusHistory.changed_by_id, TaskStatusHistory.task_id)
+            .subquery()
+        )
+        # A review or resubmission during this period cannot move an earlier completion into it.
+        earlier_completion = aliased(TaskStatusHistory)
+        completed_before_period = (
+            select(earlier_completion.task_id)
+            .where(
+                earlier_completion.task_id == first_completion.c.task_id,
+                earlier_completion.changed_by_id == first_completion.c.user_id,
+                earlier_completion.new_status.in_(terminal_statuses),
+                earlier_completion.changed_at < period_start,
+            )
+            .exists()
+        )
+        completion_bucket = bucket_expression(first_completion.c.first_completed_at)
+        completion_rows = self.db.execute(
+            select(
+                first_completion.c.user_id,
+                AnnotationTask.organization_id,
+                completion_bucket.label("bucket"),
+                func.count().label("completed_segments"),
+            )
+            .join(AnnotationTask, AnnotationTask.id == first_completion.c.task_id)
+            .where(~completed_before_period)
+            .group_by(first_completion.c.user_id, AnnotationTask.organization_id, completion_bucket)
+        ).all()
+
+        for row in activity_rows:
+            stats = grouped.setdefault(
+                (row.user_id, row.organization_id, row.bucket),
+                self._new_people_activity_stats(),
+            )
+            stats["active_seconds"] += int(row.active_seconds or 0)
+            stats["task_active_seconds"] += int(row.task_active_seconds or 0)
+            stats["idle_seconds"] += int(row.idle_seconds or 0)
+            stats["last_activity_at"] = _as_aware_utc(row.last_activity_at)
+        for row in completion_rows:
+            stats = grouped.setdefault(
+                (row.user_id, row.organization_id, row.bucket),
+                self._new_people_activity_stats(),
+            )
+            stats["completed_segments"] += int(row.completed_segments or 0)
+
+        return grouped
+
+    @staticmethod
+    def _new_people_activity_stats() -> dict[str, Any]:
+        return {
+            "active_seconds": 0,
+            "task_active_seconds": 0,
+            "idle_seconds": 0,
+            "completed_segments": 0,
+            "last_activity_at": None,
+        }
+
+    def _sum_people_activity_stats(self, stats_rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+        total = self._new_people_activity_stats()
+        for stats in stats_rows:
+            total["active_seconds"] += int(stats.get("active_seconds") or 0)
+            total["task_active_seconds"] += int(stats.get("task_active_seconds") or 0)
+            total["idle_seconds"] += int(stats.get("idle_seconds") or 0)
+            total["completed_segments"] += int(stats.get("completed_segments") or 0)
+            last_activity_at = _as_aware_utc(stats.get("last_activity_at"))
+            if last_activity_at and (
+                not total["last_activity_at"] or last_activity_at > total["last_activity_at"]
+            ):
+                total["last_activity_at"] = last_activity_at
+        return total
 
     @staticmethod
     def _people_activity_summary(stats: dict[str, Any]) -> PeopleActivitySummary:
